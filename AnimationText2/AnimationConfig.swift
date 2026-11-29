@@ -31,10 +31,10 @@ public struct AnimationConfig {
         lineHeight: CGFloat? = nil,
         letterSpacing: CGFloat = 0,
         lineSpacing: CGFloat = 0,
-        showsRandomLineColors: Bool = true,
+        showsRandomLineColors: Bool = false,
         duration: Float = 0.5,
         stagger: Float = 0.2,
-        startDelay: TimeInterval = 1,
+        startDelay: TimeInterval = 0,
         travelDistance: Float = 10,
         maxBlur: Float = 8
     ) {

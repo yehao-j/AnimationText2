@@ -19,13 +19,6 @@ public enum MetalAnimationItem {
         spacing: CGFloat = 0,
         completion: (() -> Void)? = nil
     )
-    /// 排版与 inlineView 相同（spacing 为 view 两侧各留出的间距）；区别是全程使用入场前的
-    /// 一次性快照：动画结束后 Metal 快照保持最终帧显示，不切回真实 view，view 也不会加入
-    /// 视图层级，只用于测量尺寸与光栅化。
-    case staticInlineView(
-        UIView,
-        spacing: CGFloat = 0
-    )
     /// 原生 View 独占一行并按 alignment 对齐；直接读取 view.bounds.size，宽度夹紧到 MetalAnimationView 宽度。
     /// 入场期间与 inlineView 一样使用一次性光栅化的 Metal 动画，结束后切回原始 view。
     case standaloneView(

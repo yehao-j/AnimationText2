@@ -235,9 +235,9 @@ private enum DemoText {
             .text("中间"),
             .text("\n"),
 
-            .text("静"),
-            .text("态"),
-            .staticInlineView(inlineViews[3]),
+            .text("原"),
+            .text("生"),
+            .inlineView(inlineViews[3]),
             .text("也能"),
             .text("和"),
             .text(" Text "),

@@ -235,21 +235,6 @@ enum AnimationAtlasBuilder {
                     frame: frame,
                     viewportHeight: layoutViewportSize.height,
                     delay: itemDelay,
-                    hidesAfterAnimation: true,
-                    rasters: &rasters
-                )
-            case .staticInlineView(let view, _):
-                guard let frame = textLayout.inlineFrames[itemIndex] else {
-                    description = nil
-                    break
-                }
-                description = makeViewDescription(
-                    view: view,
-                    itemIndex: itemIndex,
-                    frame: frame,
-                    viewportHeight: layoutViewportSize.height,
-                    delay: delay(for: descriptions.count),
-                    hidesAfterAnimation: false,
                     rasters: &rasters
                 )
             case .standaloneView(let view, _, let completion):
@@ -267,7 +252,6 @@ enum AnimationAtlasBuilder {
                     frame: frame,
                     viewportHeight: layoutViewportSize.height,
                     delay: itemDelay,
-                    hidesAfterAnimation: true,
                     rasters: &rasters
                 )
             case .end:
@@ -707,7 +691,7 @@ enum AnimationAtlasBuilder {
                     range: NSRange(location: attributedText.length, length: text.utf16.count)
                 ))
                 attributedText.append(NSAttributedString(string: text))
-            case .inlineView(let view, let spacing, _), .staticInlineView(let view, let spacing):
+            case .inlineView(let view, let spacing, _):
                 let size = view.bounds.size
                 if spacing > 0, itemIndex != items.startIndex {
                     appendSpacing(width: spacing)
@@ -846,7 +830,6 @@ enum AnimationAtlasBuilder {
         frame: CGRect,
         viewportHeight: CGFloat,
         delay: Float,
-        hidesAfterAnimation: Bool,
         rasters: inout [RasterKey: Raster]
     ) -> Description {
         view.setNeedsLayout()
@@ -877,7 +860,7 @@ enum AnimationAtlasBuilder {
             ),
             delay: delay,
             participatesInTimeline: true,
-            hidesAfterAnimation: hidesAfterAnimation
+            hidesAfterAnimation: true
         )
     }
 
