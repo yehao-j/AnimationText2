@@ -2,20 +2,6 @@ import CoreText
 import Metal
 import UIKit
 
-struct AnimationConfiguration {
-    /// 单个动画单元的动画时长，单位为秒。
-    static let duration: Float = 4
-    /// 相邻动画单元开始动画的时间间隔，单位为秒。
-    static let stagger: Float = 2
-    
-    /// 动画开始前的延迟时间，单位为秒。
-    static let startDelay: TimeInterval = 2
-    /// 动画单元在开始时的垂直偏移距离，单位为点。
-    static let travelDistance: Float = 10
-    /// 最大模糊半径（pt）。0 表示无模糊。
-    static let maxBlur: Float = 8
-}
-
 struct AnimationInstance {
     var origin: SIMD2<Float>
     let size: SIMD2<Float>
@@ -24,14 +10,14 @@ struct AnimationInstance {
     let blurUVOrigin: SIMD2<Float>
     let blurUVSize: SIMD2<Float>
     let delay: Float
+    let endTime: Float
     let hidesAfterAnimation: Float
-    private let padding: Float = 0
 }
 
 struct StandaloneViewLayout {
     let view: UIView
     let frame: CGRect
-    let delay: Float
+    let endTime: Float
     let completion: (() -> Void)?
 }
 
@@ -58,7 +44,7 @@ struct AnimationAtlas {
     /// 按动画实例生成顺序排列的 delay；流式追加重建时旧实例沿用这些时刻，保证不重播。
     let sequenceDelays: [Float]
     let blurAtlasSize: CGSize
-    let animationDuration: Float
+    let itemDuration: Float
     let hasEnd: Bool
     let pixelsPerPoint: Float
     let maxBlur: Float
@@ -157,13 +143,7 @@ enum AnimationAtlasBuilder {
 
     static func build(
         items: [MetalAnimationItem],
-        font: UIFont,
-        lineHeight: CGFloat,
-        textColor: UIColor,
-        letterSpacing: CGFloat,
-        lineSpacing: CGFloat,
-        showsRandomLineColors: Bool,
-        maxBlur: Float,
+        configuration: AnimationConfig,
         contentRect: CGRect,
         viewportSize: CGSize,
         contentScale: CGFloat,
@@ -171,18 +151,26 @@ enum AnimationAtlasBuilder {
         elapsed: Float,
         device: MTLDevice
     ) throws -> AnimationAtlas {
-        let maxBlur = max(0, maxBlur)
+        let font = configuration.font
+        let lineHeight = configuration.resolvedLineHeight
+        let textColor = configuration.textColor
+        let letterSpacing = configuration.letterSpacing
+        let lineSpacing = configuration.lineSpacing
+        let showsRandomLineColors = configuration.showsRandomLineColors
+        let maxBlur = max(0, configuration.maxBlur)
+        let itemDuration = configuration.resolvedDuration
+        let stagger = configuration.stagger
         let scale = max(1, contentScale)
         // sequence 是动画实例的生成序号（空白文本不产生实例、不占序号）。旧实例沿用
         // existingDelays，新实例从 max(队尾 delay + stagger, 当前已播时间) 起依次错开；
         // 整段重置即 existingDelays = []、elapsed = 0 的特例。
         let firstNewDelay = max(
-            (existingDelays.last ?? -AnimationConfiguration.stagger) + AnimationConfiguration.stagger,
+            (existingDelays.last ?? -stagger) + stagger,
             elapsed
         )
         func delay(for sequence: Int) -> Float {
             if sequence < existingDelays.count { return existingDelays[sequence] }
-            return firstNewDelay + Float(sequence - existingDelays.count) * AnimationConfiguration.stagger
+            return firstNewDelay + Float(sequence - existingDelays.count) * stagger
         }
         let measuredContentHeight = measureContentHeight(
             items: items,
@@ -238,7 +226,7 @@ enum AnimationAtlasBuilder {
                 standaloneViewLayouts.append(StandaloneViewLayout(
                     view: view,
                     frame: frame,
-                    delay: itemDelay,
+                    endTime: itemDelay + itemDuration,
                     completion: completion
                 ))
                 description = makeViewDescription(
@@ -270,7 +258,7 @@ enum AnimationAtlasBuilder {
                 standaloneViewLayouts.append(StandaloneViewLayout(
                     view: view,
                     frame: frame,
-                    delay: itemDelay,
+                    endTime: itemDelay + itemDuration,
                     completion: completion
                 ))
                 description = makeViewDescription(
@@ -308,7 +296,7 @@ enum AnimationAtlasBuilder {
             } ?? 0
             segmentAnimationEnds[segmentIndex] = max(
                 segmentAnimationEnds[segmentIndex],
-                itemHeight.delay + AnimationConfiguration.duration
+                itemHeight.delay + itemDuration
             )
             return AnimationItemHeight(
                 delay: itemHeight.delay,
@@ -343,7 +331,7 @@ enum AnimationAtlasBuilder {
                         width: frame.width,
                         height: frame.height
                     ),
-                    delay: -AnimationConfiguration.duration,
+                    delay: 0,
                     participatesInTimeline: false,
                     hidesAfterAnimation: false
                 )
@@ -362,6 +350,7 @@ enum AnimationAtlasBuilder {
                 return false
             },
             maxBlur: maxBlur,
+            itemDuration: itemDuration,
             contentScale: scale,
             device: device
         )
@@ -451,7 +440,7 @@ enum AnimationAtlasBuilder {
             layoutsBySegment[segmentIndex].append(StandaloneViewLayout(
                 view: layout.view,
                 frame: localFrame,
-                delay: layout.delay,
+                endTime: layout.endTime,
                 completion: layout.completion
             ))
         }
@@ -900,6 +889,7 @@ enum AnimationAtlasBuilder {
         rasters: [RasterKey: Raster],
         hasEnd: Bool,
         maxBlur: Float,
+        itemDuration: Float,
         contentScale: CGFloat,
         device: MTLDevice
     ) throws -> AnimationAtlas {
@@ -1027,13 +1017,15 @@ enum AnimationAtlasBuilder {
                     Float(blurPixelRect.height / CGFloat(blurAtlasHeight))
                 ),
                 delay: description.delay,
+                endTime: description.participatesInTimeline
+                    ? description.delay + itemDuration
+                    : -.greatestFiniteMagnitude,
                 hidesAfterAnimation: hidesAfterAnimation
             )
         }
 
         // delay 随生成序号严格递增，排序后即实例的生成顺序。
         let sequenceDelays = descriptions.filter(\.participatesInTimeline).map(\.delay).sorted()
-        let animationDuration = sequenceDelays.last.map { $0 + AnimationConfiguration.duration } ?? 0
         return AnimationAtlas(
             texture: texture,
             instances: instances,
@@ -1042,7 +1034,7 @@ enum AnimationAtlasBuilder {
             segmentAnimationEnds: segmentAnimationEnds,
             sequenceDelays: sequenceDelays,
             blurAtlasSize: CGSize(width: blurAtlasWidth, height: blurAtlasHeight),
-            animationDuration: animationDuration,
+            itemDuration: itemDuration,
             hasEnd: hasEnd,
             pixelsPerPoint: Float(contentScale),
             maxBlur: maxBlur

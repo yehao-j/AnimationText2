@@ -25,12 +25,11 @@ final class AnimationRenderer: NSObject {
     private var atlas: AnimationAtlas?
     private var instanceBuffer: MTLBuffer?
     private var horizontalTexture: MTLTexture?
+    private var configuration = AnimationConfig()
     private var viewportSize = CGSize.zero
-    private var startTime = CACurrentMediaTime() + 0.15
+    private var startTime = CACurrentMediaTime()
     private var nextItemHeightIndex = 0
     private var completionReported: [Bool] = []
-    /// 当前动画时间轴的起点，供 standalone view 把 delay 换算成实际等待时长。
-    var timelineStartTime: CFTimeInterval { startTime }
     var debugInstanceCount: Int { atlas?.instances.count ?? 0 }
     private var performanceMonitor = PerformanceMonitor()
 
@@ -74,13 +73,7 @@ final class AnimationRenderer: NSObject {
     @discardableResult
     func layout(
         items: [MetalAnimationItem],
-        font: UIFont,
-        lineHeight: CGFloat,
-        textColor: UIColor,
-        letterSpacing: CGFloat,
-        lineSpacing: CGFloat,
-        showsRandomLineColors: Bool,
-        maxBlur: Float,
+        configuration: AnimationConfig,
         contentRect: CGRect,
         viewportSize: CGSize,
         contentScale: CGFloat,
@@ -91,13 +84,7 @@ final class AnimationRenderer: NSObject {
         let elapsed = preservingTimeline ? Float(max(0, CACurrentMediaTime() - startTime)) : 0
         let atlas = try AnimationAtlasBuilder.build(
             items: items,
-            font: font,
-            lineHeight: lineHeight,
-            textColor: textColor,
-            letterSpacing: letterSpacing,
-            lineSpacing: lineSpacing,
-            showsRandomLineColors: showsRandomLineColors,
-            maxBlur: maxBlur,
+            configuration: configuration,
             contentRect: contentRect,
             viewportSize: viewportSize,
             contentScale: contentScale,
@@ -112,6 +99,7 @@ final class AnimationRenderer: NSObject {
             options: .storageModeShared
         )
         self.atlas = atlas
+        self.configuration = configuration
         self.viewportSize = viewportSize
         completionReported = [Bool](repeating: false, count: atlas.contentSegments.count)
         if !preservingTimeline { replay() }
@@ -119,33 +107,31 @@ final class AnimationRenderer: NSObject {
     }
 
     func replay() {
-        startTime = CACurrentMediaTime() + AnimationConfiguration.startDelay
+        startTime = CACurrentMediaTime() + configuration.startDelay
         nextItemHeightIndex = 0
     }
 
-    func draw(in view: MTKView, segmentIndex: Int, reportsEvents: Bool) {
+    func draw(
+        in view: MTKView,
+        segmentIndex: Int,
+        revealCompletedViews: (Float) -> [() -> Void]
+    ) {
         guard let atlas, atlas.contentSegments.indices.contains(segmentIndex) else { return }
         let contentSegment = atlas.contentSegments[segmentIndex]
         let now = CACurrentMediaTime()
-        let rawElapsed = Float(max(0, now - startTime))
-        if reportsEvents {
+        let elapsed = Float(now - startTime)
+        if segmentIndex == 0 {
             while nextItemHeightIndex < atlas.itemHeights.count {
                 let itemHeight = atlas.itemHeights[nextItemHeightIndex]
-                guard itemHeight.delay <= rawElapsed else { break }
+                guard itemHeight.delay <= max(0, elapsed) else { break }
                 nextItemHeightIndex += 1
                 onItemAnimationStart?(itemHeight.height)
+                guard self.atlas?.texture === atlas.texture else { return }
             }
-        }
-        // 每个 contentView 只对自己分段内的动画负责，到点后各自上报一次完成。
-        if atlas.hasEnd,
-           segmentIndex < completionReported.count,
-           !completionReported[segmentIndex],
-           rawElapsed >= atlas.segmentAnimationEnds[segmentIndex] {
-            completionReported[segmentIndex] = true
-            onAnimationComplete?(segmentIndex)
         }
 
         if atlas.instances.isEmpty {
+            reportCompletion(of: segmentIndex, in: atlas, at: elapsed)
             return
         }
         guard let instanceBuffer,
@@ -169,12 +155,10 @@ final class AnimationRenderer: NSObject {
             return
         }
 
-        let elapsed = min(rawElapsed, atlas.animationDuration)
-
         var uniforms = AnimationUniforms(
             time: elapsed,
-            duration: AnimationConfiguration.duration,
-            travelDistance: AnimationConfiguration.travelDistance,
+            duration: atlas.itemDuration,
+            travelDistance: configuration.travelDistance,
             maxBlurInPixels: atlas.maxBlur * atlas.pixelsPerPoint,
             renderOffsetY: Float(contentSegment.renderOffsetY),
             viewportSize: SIMD2(Float(viewportSize.width), Float(viewportSize.height)),
@@ -236,14 +220,36 @@ final class AnimationRenderer: NSObject {
         )
         verticalEncoder.endEncoding()
 
-        commandBuffer.present(drawable)
-        commandBuffer.commit()
-
-        if reportsEvents {
-            if let snapshot = performanceMonitor.frameRendered(at: now, itemCount: atlas.instances.count) {
-                onStats?(snapshot)
-            }
+        if view.presentsWithTransaction {
+            // 同一事务呈现移除快照的 Metal 帧，并显示对应的 UIKit 视图。
+            commandBuffer.commit()
+            commandBuffer.waitUntilScheduled()
+            guard commandBuffer.status != .error else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            drawable.present()
+            let completions = revealCompletedViews(elapsed)
+            CATransaction.commit()
+            completions.forEach { $0() }
+        } else {
+            commandBuffer.present(drawable)
+            commandBuffer.commit()
         }
+
+        reportCompletion(of: segmentIndex, in: atlas, at: elapsed)
+        if segmentIndex == 0,
+           let snapshot = performanceMonitor.frameRendered(at: now, itemCount: atlas.instances.count) {
+            onStats?(snapshot)
+        }
+    }
+
+    private func reportCompletion(of segmentIndex: Int, in atlas: AnimationAtlas, at elapsed: Float) {
+        guard self.atlas?.texture === atlas.texture,
+              atlas.hasEnd,
+              !completionReported[segmentIndex],
+              elapsed >= atlas.segmentAnimationEnds[segmentIndex] else { return }
+        completionReported[segmentIndex] = true
+        onAnimationComplete?(segmentIndex)
     }
 
     private func horizontalTexture(for atlas: AnimationAtlas) -> MTLTexture? {

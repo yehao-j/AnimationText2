@@ -1,5 +1,4 @@
 import MetalKit
-import QuartzCore
 import UIKit
 
 public enum MetalStandaloneViewAlignment {
@@ -102,7 +101,6 @@ public final class MetalAnimationView: UIView {
     private var renderer: AnimationRenderer?
     private var storedItems: [MetalAnimationItem] = []
     private var lastContentScale: CGFloat = 0
-    private var timelineStartTime = CACurrentMediaTime()
     private var renderedContentHeight: CGFloat = 0
     private var lastReportedContentHeight: CGFloat?
     private var completedSegmentIndexes: Set<Int> = []
@@ -134,33 +132,21 @@ public final class MetalAnimationView: UIView {
     public override var backgroundColor: UIColor? {
         didSet { metalViews.forEach { $0.backgroundColor = backgroundColor } }
     }
-    /// 文本颜色；修改后重新排版并从头播放。
-    public var textColor = UIColor(red: 0.09, green: 0.10, blue: 0.11, alpha: 1) {
-        didSet { invalidateContentLayout() }
-    }
-    /// 文本字体；修改后重新排版并从头播放。
-    public var font = UIFont.systemFont(ofSize: 17, weight: .regular) {
-        didSet { invalidateContentLayout() }
-    }
-    /// 普通文本行的行高，为当前字体行高向上取整，单位为点。
-    private var lineHeight: CGFloat { ceil(font.lineHeight) }
-    /// 字符间距，单位为点；修改后重新排版并从头播放。
-    public var letterSpacing: CGFloat = 0 {
-        didSet { invalidateContentLayout() }
-    }
-    /// 相邻文本行之间的额外间距，单位为点；修改后重新排版并从头播放。
-    public var lineSpacing: CGFloat = 0 {
-        didSet { invalidateContentLayout() }
-    }
-    /// 是否为每个文本行绘制随机背景色；颜色生成后保持不变，透明度为 0.5。修改后重新排版并从头播放。
-    public var showsRandomLineColors = true {
+    /// 排版与动画配置；修改配置或其中的属性后重新排版并从头播放。
+    public var configuration: AnimationConfig {
         didSet { invalidateContentLayout() }
     }
 
-    public init(frame frameRect: CGRect, height: CGFloat, device: MTLDevice?) {
+    public init(
+        frame frameRect: CGRect,
+        height: CGFloat,
+        device: MTLDevice?,
+        configuration: AnimationConfig = .init()
+    ) {
         // 排版宽度与单个 Metal 画布高度在创建时确定且不再变化，必须传入有效值。
         precondition(frameRect.width > 0, "MetalAnimationView 需要有效的 frame，width 不能为 0")
         precondition(height > 0, "MetalAnimationView 需要有效的 height，height 不能为 0")
+        self.configuration = configuration
         contentHeight = height
         let metalDevice = device ?? MTLCreateSystemDefaultDevice()
         self.device = metalDevice
@@ -174,7 +160,7 @@ public final class MetalAnimationView: UIView {
             initializationError = "这台设备不支持 Metal"
         }
         super.init(frame: frameRect)
-//        clipsToBounds = true
+        backgroundColor = .clear
         configureRenderer()
         appendMetalView()
     }
@@ -207,19 +193,12 @@ public final class MetalAnimationView: UIView {
         do {
             let contentSegments = try renderer.layout(
                 items: items,
-                font: font,
-                lineHeight: lineHeight,
-                textColor: textColor,
-                letterSpacing: letterSpacing,
-                lineSpacing: lineSpacing,
-                showsRandomLineColors: showsRandomLineColors,
-                maxBlur: AnimationConfiguration.maxBlur,
+                configuration: configuration,
                 contentRect: CGRect(x: 0, y: 0, width: bounds.width, height: contentHeight),
                 viewportSize: CGSize(width: bounds.width, height: contentHeight),
                 contentScale: contentScale,
                 preservingTimeline: preservingTimeline
             )
-            timelineStartTime = renderer.timelineStartTime
             updateMetalViews(with: contentSegments, preservingTimeline: preservingTimeline)
             lastContentScale = contentScale
             pendingLayout = nil
@@ -296,11 +275,10 @@ public final class MetalAnimationView: UIView {
             metalView.frame.origin.y = y
             metalView.applyStandaloneViewLayouts(
                 segment.standaloneViewLayouts,
-                timelineStartTime: timelineStartTime,
                 preservingTimeline: preservingTimeline
             )
             metalView.isPaused = false
-            y += segment.visibleHeight + lineSpacing
+            y += segment.visibleHeight + configuration.lineSpacing
         }
     }
 
@@ -316,7 +294,6 @@ private final class MetalContentView: MTKView, MTKViewDelegate {
     private let renderer: AnimationRenderer?
     private let segmentIndex: Int
     private var standaloneViewLayouts: [StandaloneViewLayout] = []
-    private var timelineStartTime = CACurrentMediaTime()
     private var standaloneContainers: [ObjectIdentifier: UIView] = [:]
 
     init(
@@ -364,11 +341,11 @@ private final class MetalContentView: MTKView, MTKViewDelegate {
 
     func applyStandaloneViewLayouts(
         _ layouts: [StandaloneViewLayout],
-        timelineStartTime: CFTimeInterval,
         preservingTimeline: Bool
     ) {
         standaloneViewLayouts = layouts
-        self.timelineStartTime = timelineStartTime
+        // 这一分段的所有帧按事务呈现，避免异步帧抢在交接帧之前显示。
+        presentsWithTransaction = !layouts.isEmpty
         layoutStandaloneViews(preservingTimeline: preservingTimeline)
     }
 
@@ -412,17 +389,16 @@ private final class MetalContentView: MTKView, MTKViewDelegate {
         }
     }
 
-    private func showCompletedStandaloneViews() {
-        let now = CACurrentMediaTime()
+    private func revealCompletedViews(at elapsed: Float) -> [() -> Void] {
+        var completions: [() -> Void] = []
         for layout in standaloneViewLayouts {
-            guard let container = standaloneContainers[ObjectIdentifier(layout.view)],
-                  container.isHidden,
-                  now >= timelineStartTime
-                    + TimeInterval(layout.delay)
-                    + TimeInterval(AnimationConfiguration.duration) else { continue }
+            guard elapsed >= layout.endTime,
+                  let container = standaloneContainers[ObjectIdentifier(layout.view)],
+                  container.isHidden else { continue }
             container.isHidden = false
-            layout.completion?()
+            if let completion = layout.completion { completions.append(completion) }
         }
+        return completions
     }
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
@@ -433,7 +409,6 @@ private final class MetalContentView: MTKView, MTKViewDelegate {
     }
 
     public func draw(in view: MTKView) {
-        renderer?.draw(in: view, segmentIndex: segmentIndex, reportsEvents: segmentIndex == 0)
-        showCompletedStandaloneViews()
+        renderer?.draw(in: view, segmentIndex: segmentIndex, revealCompletedViews: revealCompletedViews)
     }
 }

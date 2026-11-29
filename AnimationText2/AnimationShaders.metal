@@ -9,8 +9,8 @@ struct AnimationInstance {
     float2 blurUVOrigin;
     float2 blurUVSize;
     float delay;
+    float endTime;
     float hidesAfterAnimation;
-    float padding;
 };
 
 struct AnimationUniforms {
@@ -35,29 +35,36 @@ struct VertexOut {
 VertexOut animatedInstanceVertex(
     const AnimationInstance instance,
     const float2 corner,
-    constant AnimationUniforms &uniforms
+    constant AnimationUniforms &uniforms,
+    const bool horizontal
 ) {
-    const float rawProgress = (uniforms.time - instance.delay) / uniforms.duration;
-    const float progress = saturate(rawProgress);
-
-    VertexOut out;
-    out.uv = float2(0);
-    out.uvMin = float2(0);
-    out.uvMax = float2(0);
-    out.opacity = smoothstep(0.0, 0.16, progress);
-    out.blurRadiusInPixels = uniforms.maxBlurInPixels * (1.0 - smoothstep(0.12, 1.0, progress));
-
+    VertexOut out = {};
     out.position = float4(2, 2, 0, 1);
-    if (rawProgress <= 0.0
-        || (rawProgress >= 1.0 && instance.hidesAfterAnimation > 0.5)) {
+    const bool finished = uniforms.time >= instance.endTime;
+    if (finished ? instance.hidesAfterAnimation > 0.5 : uniforms.time <= instance.delay) {
         return out;
     }
 
-    const float easedProgress = 1.0 - pow(1.0 - progress, 3.0);
-    float2 position = instance.origin + corner * instance.size;
-    position.y += uniforms.renderOffsetY;
-    position.y -= (1.0 - easedProgress) * uniforms.travelDistance;
-    out.position = float4(position / uniforms.viewportSize * 2.0 - 1.0, 0, 1);
+    const float progress = finished ? 1.0 : saturate((uniforms.time - instance.delay) / uniforms.duration);
+    out.opacity = smoothstep(0.0, 0.16, progress);
+    out.blurRadiusInPixels = uniforms.maxBlurInPixels * (1.0 - smoothstep(0.12, 1.0, progress));
+    const float2 uvCorner = float2(corner.x, 1.0 - corner.y);
+    if (horizontal) {
+        out.uv = instance.uvOrigin + uvCorner * instance.uvSize;
+        out.uvMin = instance.uvOrigin;
+        out.uvMax = instance.uvOrigin + instance.uvSize;
+        const float2 blurUV = instance.blurUVOrigin + uvCorner * instance.blurUVSize;
+        out.position = float4(blurUV.x * 2.0 - 1.0, 1.0 - blurUV.y * 2.0, 0, 1);
+    } else {
+        out.uv = instance.blurUVOrigin + uvCorner * instance.blurUVSize;
+        out.uvMin = instance.blurUVOrigin;
+        out.uvMax = instance.blurUVOrigin + instance.blurUVSize;
+        const float easedProgress = 1.0 - pow(1.0 - progress, 3.0);
+        float2 position = instance.origin + corner * instance.size;
+        position.y += uniforms.renderOffsetY;
+        position.y -= (1.0 - easedProgress) * uniforms.travelDistance;
+        out.position = float4(position / uniforms.viewportSize * 2.0 - 1.0, 0, 1);
+    }
     return out;
 }
 
@@ -71,21 +78,7 @@ vertex VertexOut horizontalAnimationVertex(
         float2(0, 0), float2(1, 0), float2(0, 1),
         float2(0, 1), float2(1, 0), float2(1, 1)
     };
-    const AnimationInstance instance = instances[instanceID];
-    const float2 corner = corners[vertexID];
-    VertexOut out = animatedInstanceVertex(instance, corner, uniforms);
-    out.uv = instance.uvOrigin + float2(corner.x, 1.0 - corner.y) * instance.uvSize;
-    out.uvMin = instance.uvOrigin;
-    out.uvMax = instance.uvOrigin + instance.uvSize;
-
-    const float rawProgress = (uniforms.time - instance.delay) / uniforms.duration;
-    if (rawProgress > 0.0
-        && (rawProgress < 1.0 || instance.hidesAfterAnimation <= 0.5)) {
-        const float2 blurUV = instance.blurUVOrigin
-            + float2(corner.x, 1.0 - corner.y) * instance.blurUVSize;
-        out.position = float4(blurUV.x * 2.0 - 1.0, 1.0 - blurUV.y * 2.0, 0, 1);
-    }
-    return out;
+    return animatedInstanceVertex(instances[instanceID], corners[vertexID], uniforms, true);
 }
 
 vertex VertexOut verticalAnimationVertex(
@@ -98,13 +91,7 @@ vertex VertexOut verticalAnimationVertex(
         float2(0, 0), float2(1, 0), float2(0, 1),
         float2(0, 1), float2(1, 0), float2(1, 1)
     };
-    const AnimationInstance instance = instances[instanceID];
-    const float2 corner = corners[vertexID];
-    VertexOut out = animatedInstanceVertex(instance, corner, uniforms);
-    out.uv = instance.blurUVOrigin + float2(corner.x, 1.0 - corner.y) * instance.blurUVSize;
-    out.uvMin = instance.blurUVOrigin;
-    out.uvMax = instance.blurUVOrigin + instance.blurUVSize;
-    return out;
+    return animatedInstanceVertex(instances[instanceID], corners[vertexID], uniforms, false);
 }
 
 float2 clampToInstance(
