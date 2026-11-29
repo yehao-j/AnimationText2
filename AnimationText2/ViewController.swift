@@ -13,15 +13,10 @@ final class ViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = UIColor(red: 0.8, green: 0.8, blue: 0.8, alpha: 1)
         
-        var configuration = AnimationConfig()
-        configuration.textColor = .red
-        configuration.showsRandomLineColors = false
 
         let metalView = MetalAnimationView(
             frame: CGRect(x: 20, y: 100, width: view.bounds.width - 40, height: 0),
-            height: 200,
-            device: nil,
-            configuration: configuration
+            contentHeight: 200
         )
         metalView.layer.borderWidth = 1
         metalView.layer.borderColor = UIColor.green.cgColor

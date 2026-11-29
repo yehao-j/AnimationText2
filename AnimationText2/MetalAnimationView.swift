@@ -97,7 +97,7 @@ private extension Unicode.Scalar {
 public final class MetalAnimationView: UIView {
     private var metalViews: [MetalContentView] = []
     private let contentHeight: CGFloat
-    private let device: MTLDevice?
+    private var device: MTLDevice?
     private var renderer: AnimationRenderer?
     private var storedItems: [MetalAnimationItem] = []
     private var lastContentScale: CGFloat = 0
@@ -139,18 +139,16 @@ public final class MetalAnimationView: UIView {
 
     public init(
         frame frameRect: CGRect,
-        height: CGFloat,
-        device: MTLDevice?,
+        contentHeight: CGFloat,
         configuration: AnimationConfig = .init()
     ) {
         // 排版宽度与单个 Metal 画布高度在创建时确定且不再变化，必须传入有效值。
         precondition(frameRect.width > 0, "MetalAnimationView 需要有效的 frame，width 不能为 0")
-        precondition(height > 0, "MetalAnimationView 需要有效的 height，height 不能为 0")
+        precondition(contentHeight > 0, "MetalAnimationView 需要有效的 contentHeight，contentHeight 不能为 0")
         self.configuration = configuration
-        contentHeight = height
-        let metalDevice = device ?? MTLCreateSystemDefaultDevice()
-        self.device = metalDevice
-        if let metalDevice {
+        self.contentHeight = contentHeight
+        self.device = MTLCreateSystemDefaultDevice()
+        if let metalDevice =  self.device {
             do {
                 renderer = try AnimationRenderer(device: metalDevice, pixelFormat: .bgra8Unorm)
             } catch {
