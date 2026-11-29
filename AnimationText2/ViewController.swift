@@ -48,8 +48,9 @@ final class ViewController: UIViewController {
             )
             self?.detailLabel.text = "\(snapshot.itemCount) 个动画单元 · 2 draw calls/帧 · 单核 = 100%"
         }
-        metalView.onAnimationComplete = { [weak self] index in
-            self?.statsLabel.text = "contentView \(index) 动画已结束"
+        metalView.onAnimationComplete = { [weak self] in
+            print("--------全部完成")
+            self?.statsLabel.text = "全部入场动画已完成"
         }
         metalView.onError = { [weak self] message in
             self?.showError(title: "排版失败", message: message)
@@ -215,8 +216,8 @@ private enum DemoText {
             .text("一起"),
             .text(" Animation"),
             .inlineView(inlineViews[1], spacing: 9),
-            .standaloneView(standaloneView, alignment: .left, completion: {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            .standaloneView(standaloneView, completion: {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                     standaloneIndicator.startAnimating()
                 }
             }),
@@ -252,9 +253,9 @@ private enum DemoText {
         文字、单词和行内视图共用同一时间轴的入场动画。
         Streaming tokens arrive over SSE, and each word animates as it lands.
 
-        每个 contentView 在自身动画全部播完后各触发一次完成回调。
+        所有内容的入场动画都播完后，触发一次完成回调。
         Extra batches keep appending to the timeline without replaying earlier items.
-        完成后该 contentView 会独立暂停，不再占用每帧的绘制开销。
+        全部完成后暂停绘制。
         """
         let bodyItems = MetalAnimationItem.tokenize(content)
         var batches = [prefix]

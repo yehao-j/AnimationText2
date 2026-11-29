@@ -15,7 +15,7 @@ struct AnimationUniforms {
 
 final class AnimationRenderer: NSObject {
     var onStats: ((PerformanceSnapshot) -> Void)?
-    var onAnimationComplete: ((Int) -> Void)?
+    var onSegmentComplete: ((Int) -> Void)?
     var onItemAnimationStart: ((CGFloat) -> Void)?
 
     private let device: MTLDevice
@@ -114,7 +114,7 @@ final class AnimationRenderer: NSObject {
     func draw(
         in view: MTKView,
         segmentIndex: Int,
-        revealCompletedViews: (Float) -> [() -> Void]
+        updateViews: (Float, Float) -> [() -> Void]
     ) {
         guard let atlas, atlas.contentSegments.indices.contains(segmentIndex) else { return }
         let contentSegment = atlas.contentSegments[segmentIndex]
@@ -130,18 +130,57 @@ final class AnimationRenderer: NSObject {
             }
         }
 
-        if atlas.instances.isEmpty {
-            reportCompletion(of: segmentIndex, in: atlas, at: elapsed)
-            return
-        }
-        guard let instanceBuffer,
-              let renderPassDescriptor = view.currentRenderPassDescriptor,
+        guard let renderPassDescriptor = view.currentRenderPassDescriptor,
               let drawable = view.currentDrawable,
-              let commandBuffer = commandQueue.makeCommandBuffer(),
-              let horizontalTexture = horizontalTexture(for: atlas) else {
-            return
+              let commandBuffer = commandQueue.makeCommandBuffer() else { return }
+        if atlas.instances.isEmpty {
+            // 即使全部内容由 UIKit 绘制，也要清除上一帧的 Metal 内容。
+            guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+                return
+            }
+            encoder.endEncoding()
+        } else {
+            guard let instanceBuffer, let horizontalTexture = horizontalTexture(for: atlas),
+                  encodeInstances(
+                    in: view, atlas: atlas, segment: contentSegment, elapsed: elapsed,
+                    instanceBuffer: instanceBuffer, horizontalTexture: horizontalTexture,
+                    commandBuffer: commandBuffer, renderPassDescriptor: renderPassDescriptor
+                  ) else { return }
         }
 
+        if view.presentsWithTransaction {
+            // 同一事务呈现移除快照的 Metal 帧，并显示对应的 UIKit 视图。
+            commandBuffer.commit()
+            commandBuffer.waitUntilScheduled()
+            guard commandBuffer.status != .error else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            drawable.present()
+            let completions = updateViews(elapsed, configuration.travelDistance)
+            CATransaction.commit()
+            completions.forEach { $0() }
+        } else {
+            commandBuffer.present(drawable)
+            commandBuffer.commit()
+        }
+
+        if segmentIndex == 0,
+           let snapshot = performanceMonitor.frameRendered(at: now, itemCount: atlas.itemHeights.count) {
+            onStats?(snapshot)
+        }
+        reportCompletion(of: segmentIndex, in: atlas, at: elapsed)
+    }
+
+    private func encodeInstances(
+        in view: MTKView,
+        atlas: AnimationAtlas,
+        segment contentSegment: AnimationContentSegment,
+        elapsed: Float,
+        instanceBuffer: MTLBuffer,
+        horizontalTexture: MTLTexture,
+        commandBuffer: MTLCommandBuffer,
+        renderPassDescriptor: MTLRenderPassDescriptor
+    ) -> Bool {
         let horizontalPass = MTLRenderPassDescriptor()
         horizontalPass.colorAttachments[0].texture = horizontalTexture
         horizontalPass.colorAttachments[0].loadAction = .clear
@@ -152,7 +191,7 @@ final class AnimationRenderer: NSObject {
         guard let horizontalEncoder = commandBuffer.makeRenderCommandEncoder(
             descriptor: horizontalPass
         ) else {
-            return
+            return false
         }
 
         var uniforms = AnimationUniforms(
@@ -192,7 +231,7 @@ final class AnimationRenderer: NSObject {
         guard let verticalEncoder = commandBuffer.makeRenderCommandEncoder(
             descriptor: renderPassDescriptor
         ) else {
-            return
+            return false
         }
         verticalEncoder.setRenderPipelineState(verticalPipelineState)
         let scaleY = view.drawableSize.height / view.bounds.height
@@ -219,37 +258,17 @@ final class AnimationRenderer: NSObject {
             instanceCount: atlas.instances.count
         )
         verticalEncoder.endEncoding()
-
-        if view.presentsWithTransaction {
-            // 同一事务呈现移除快照的 Metal 帧，并显示对应的 UIKit 视图。
-            commandBuffer.commit()
-            commandBuffer.waitUntilScheduled()
-            guard commandBuffer.status != .error else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            drawable.present()
-            let completions = revealCompletedViews(elapsed)
-            CATransaction.commit()
-            completions.forEach { $0() }
-        } else {
-            commandBuffer.present(drawable)
-            commandBuffer.commit()
-        }
-
-        reportCompletion(of: segmentIndex, in: atlas, at: elapsed)
-        if segmentIndex == 0,
-           let snapshot = performanceMonitor.frameRendered(at: now, itemCount: atlas.instances.count) {
-            onStats?(snapshot)
-        }
+        return true
     }
 
     private func reportCompletion(of segmentIndex: Int, in atlas: AnimationAtlas, at elapsed: Float) {
         guard self.atlas?.texture === atlas.texture,
               atlas.hasEnd,
+              segmentIndex != 0 || nextItemHeightIndex == atlas.itemHeights.count,
               !completionReported[segmentIndex],
               elapsed >= atlas.segmentAnimationEnds[segmentIndex] else { return }
         completionReported[segmentIndex] = true
-        onAnimationComplete?(segmentIndex)
+        onSegmentComplete?(segmentIndex)
     }
 
     private func horizontalTexture(for atlas: AnimationAtlas) -> MTLTexture? {

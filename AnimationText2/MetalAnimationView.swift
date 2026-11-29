@@ -12,21 +12,23 @@ public enum MetalAnimationItem {
     /// 作为行内元素紧跟前一个元素排版，直接读取 view.bounds.size，并在当前行内垂直居中；
     /// spacing 为 view 两侧各留出的间距。view 是首个 item 时不加左侧间距；右侧间距用行尾空格
     /// 实现，view 排到行尾时间距悬挂不显示，也不会把 view 挤到下一行。
-    /// 入场前只光栅化一次，与文本共用 Metal 位移、透明度和高斯模糊动画；期间 view 必须保持静态。
-    /// 动画结束切回原始 view 并回调 completion，之后可执行原生 UIKit 内部动画（流式追加不重播旧内容）。
+    /// usesBlur 默认开启，用 Metal 快照播放模糊入场，结束后显示原始 view。
+    /// 关闭时由原始 view 直接淡入并移动。两种模式均在入场结束时回调 completion。
     case inlineView(
         UIView,
         spacing: CGFloat = 0,
+        usesBlur: Bool = true,
         completion: (() -> Void)? = nil
     )
     /// 原生 View 独占一行并按 alignment 对齐；直接读取 view.bounds.size，宽度夹紧到 MetalAnimationView 宽度。
-    /// 入场期间与 inlineView 一样使用一次性光栅化的 Metal 动画，结束后切回原始 view。
+    /// usesBlur 与 inlineView 相同，关闭时直接显示原始 view 的位移和淡入动画。
     case standaloneView(
         UIView,
-        alignment: MetalStandaloneViewAlignment = .center,
+        alignment: MetalStandaloneViewAlignment = .left,
+        usesBlur: Bool = true,
         completion: (() -> Void)? = nil
     )
-    /// 标记流式内容结束；不参与排版，各 contentView 自身动画完成后触发 onAnimationComplete。
+    /// 标记流式内容结束。所有分段的入场动画完成后触发 onAnimationComplete。
     case end
 }
 
@@ -94,9 +96,10 @@ public final class MetalAnimationView: UIView {
     private var renderer: AnimationRenderer?
     private var storedItems: [MetalAnimationItem] = []
     private var lastContentScale: CGFloat = 0
-    private var renderedContentHeight: CGFloat = 0
     private var lastReportedContentHeight: CGFloat?
     private var completedSegmentIndexes: Set<Int> = []
+
+    private var didReportAnimationComplete = false
 
     private enum PendingLayout {
         case append
@@ -106,9 +109,8 @@ public final class MetalAnimationView: UIView {
     private var appendLayoutScheduled = false
 
     public var onStats: ((PerformanceSnapshot) -> Void)?
-    /// 收到 end 后，每个 contentView 自身动画全部完成时各回调一次（参数为 contentView 序号）；
-    /// 最后一次回调时视图高度已调整为内容高度。
-    public var onAnimationComplete: ((Int) -> Void)?
+    /// 收到 .end 且所有 item 的入场动画完成后，每轮播放回调一次。
+    public var onAnimationComplete: (() -> Void)?
     /// 每行首个 item 渲染前回调截至该行的累计高度，相同高度不重复回调。
     public var onRenderedContentHeight: ((CGFloat) -> Void)?
     public var onError: ((String) -> Void)?
@@ -206,7 +208,7 @@ public final class MetalAnimationView: UIView {
         renderer?.onStats = { [weak self] snapshot in
             self?.onStats?(snapshot)
         }
-        renderer?.onAnimationComplete = { [weak self] segmentIndex in
+        renderer?.onSegmentComplete = { [weak self] segmentIndex in
             guard let self else { return }
             self.completedSegmentIndexes.insert(segmentIndex)
             // 序号 0 的 contentView 负责驱动整体事件（高度回调、性能统计），
@@ -214,15 +216,18 @@ public final class MetalAnimationView: UIView {
             if segmentIndex != 0, self.metalViews.indices.contains(segmentIndex) {
                 self.metalViews[segmentIndex].isPaused = true
             }
-            self.onAnimationComplete?(segmentIndex)
-            print("contentView \(segmentIndex) 动画完成，MetalAnimationView 整体高度：", self.renderedContentHeight)
-            if self.completedSegmentIndexes.count == self.metalViews.count {
-                self.metalViews.forEach { $0.isPaused = true }
+            guard self.completedSegmentIndexes.count == self.metalViews.count else { return }
+            self.metalViews.forEach { $0.isPaused = true }
+            guard self.pendingLayout == nil, !self.didReportAnimationComplete else { return }
+            self.didReportAnimationComplete = true
+            self.onAnimationComplete?()
+            
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                self.clipsToBounds = true
             }
         }
         renderer?.onItemAnimationStart = { [weak self] height in
             guard let self else { return }
-            self.renderedContentHeight = height
             guard self.lastReportedContentHeight != height else { return }
             self.lastReportedContentHeight = height
             self.frame.size.height = height
@@ -254,6 +259,7 @@ public final class MetalAnimationView: UIView {
         preservingTimeline: Bool
     ) {
         completedSegmentIndexes.removeAll()
+        if !preservingTimeline { didReportAnimationComplete = false }
         while metalViews.count < contentSegments.count {
             appendMetalView()
         }
@@ -275,7 +281,6 @@ public final class MetalAnimationView: UIView {
 
     private func invalidateContentLayout() {
         pendingLayout = .rebuild
-        renderedContentHeight = 0
         layoutItemsIfNeeded()
     }
 }
@@ -285,6 +290,7 @@ private final class MetalContentView: MTKView, MTKViewDelegate {
     private let renderer: AnimationRenderer?
     private let segmentIndex: Int
     private var standaloneViewLayouts: [StandaloneViewLayout] = []
+    private var completedViews = Set<ObjectIdentifier>()
     private var standaloneContainers: [ObjectIdentifier: UIView] = [:]
 
     init(
@@ -368,26 +374,43 @@ private final class MetalContentView: MTKView, MTKViewDelegate {
             layout.view.setNeedsLayout()
             layout.view.layoutIfNeeded()
         }
-        prepareStandaloneViews(newIdentifiers: preservingTimeline ? newIdentifiers : nil)
-    }
-
-    /// newIdentifiers 为 nil 时全部重播；否则只处理本次新增的 view，已显示的保持原状。
-    private func prepareStandaloneViews(newIdentifiers: Set<ObjectIdentifier>?) {
+        if preservingTimeline {
+            completedViews.formIntersection(validIdentifiers)
+        } else {
+            completedViews.removeAll()
+        }
         for layout in standaloneViewLayouts {
             let identifier = ObjectIdentifier(layout.view)
-            if let newIdentifiers, !newIdentifiers.contains(identifier) { continue }
-            standaloneContainers[identifier]?.isHidden = true
+            guard !preservingTimeline || newIdentifiers.contains(identifier),
+                  let container = standaloneContainers[identifier] else { continue }
+            container.isHidden = true
+            container.alpha = 1
+            container.transform = .identity
         }
     }
 
-    private func revealCompletedViews(at elapsed: Float) -> [() -> Void] {
+    private func updateViews(at elapsed: Float, travelDistance: Float) -> [() -> Void] {
         var completions: [() -> Void] = []
         for layout in standaloneViewLayouts {
-            guard elapsed >= layout.endTime,
-                  let container = standaloneContainers[ObjectIdentifier(layout.view)],
-                  container.isHidden else { continue }
-            container.isHidden = false
-            if let completion = layout.completion { completions.append(completion) }
+            let identifier = ObjectIdentifier(layout.view)
+            guard !completedViews.contains(identifier), elapsed >= layout.startTime,
+                  let container = standaloneContainers[identifier] else { continue }
+            if elapsed >= layout.endTime {
+                container.transform = .identity
+                container.alpha = 1
+                container.isHidden = false
+                completedViews.insert(identifier)
+                if let completion = layout.completion { completions.append(completion) }
+            } else if !layout.usesBlur {
+                // 与 Metal shader 的三次缓出和 smoothstep 淡入共用同一进度。
+                let progress = (elapsed - layout.startTime) / (layout.endTime - layout.startTime)
+                let remaining = 1 - progress
+                let offset = travelDistance * remaining * remaining * remaining
+                let fade = min(progress / 0.16, 1)
+                container.transform = CGAffineTransform(translationX: 0, y: CGFloat(offset))
+                container.alpha = CGFloat(fade * fade * (3 - 2 * fade))
+                container.isHidden = false
+            }
         }
         return completions
     }
@@ -400,6 +423,6 @@ private final class MetalContentView: MTKView, MTKViewDelegate {
     }
 
     public func draw(in view: MTKView) {
-        renderer?.draw(in: view, segmentIndex: segmentIndex, revealCompletedViews: revealCompletedViews)
+        renderer?.draw(in: view, segmentIndex: segmentIndex, updateViews: updateViews)
     }
 }

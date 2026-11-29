@@ -16,7 +16,9 @@ struct AnimationInstance {
 
 struct StandaloneViewLayout {
     let view: UIView
-    let frame: CGRect
+    var frame: CGRect
+    let usesBlur: Bool
+    let startTime: Float
     let endTime: Float
     let completion: (() -> Void)?
 }
@@ -207,63 +209,44 @@ enum AnimationAtlasBuilder {
         var rasters: [RasterKey: Raster] = [:]
 
         for (itemIndex, item) in items.enumerated() {
-            let description: Description?
+            let itemDelay = delay(for: itemHeights.count)
             switch item {
             case .text(let text):
-                description = makeTextDescription(
+                guard let description = makeTextDescription(
                     text: text,
                     textColor: textColor,
                     glyphs: glyphsByItem[itemIndex] ?? [],
-                    delay: delay(for: descriptions.count),
-                    rasters: &rasters
-                )
-            case .inlineView(let view, _, let completion):
-                guard let frame = textLayout.inlineFrames[itemIndex] else {
-                    description = nil
-                    break
-                }
-                let itemDelay = delay(for: descriptions.count)
-                standaloneViewLayouts.append(StandaloneViewLayout(
-                    view: view,
-                    frame: frame,
-                    endTime: itemDelay + itemDuration,
-                    completion: completion
-                ))
-                description = makeViewDescription(
-                    view: view,
-                    itemIndex: itemIndex,
-                    frame: frame,
-                    viewportHeight: layoutViewportSize.height,
                     delay: itemDelay,
                     rasters: &rasters
-                )
-            case .standaloneView(let view, _, let completion):
-                let frame = textLayout.standaloneFrames[itemIndex]!
-                let itemDelay = delay(for: descriptions.count)
-                standaloneViewLayouts.append(StandaloneViewLayout(
-                    view: view,
-                    frame: frame,
-                    endTime: itemDelay + itemDuration,
-                    completion: completion
-                ))
-                description = makeViewDescription(
-                    view: view,
-                    itemIndex: itemIndex,
-                    frame: frame,
-                    viewportHeight: layoutViewportSize.height,
-                    delay: itemDelay,
-                    rasters: &rasters
-                )
-            case .end:
-                description = nil
-            }
-            if let description {
+                ) else { continue }
                 descriptions.append(description)
-                itemHeights.append(AnimationItemHeight(
-                    delay: description.delay,
-                    height: textLayout.itemHeights[itemIndex]!
+            case .inlineView(let view, _, let usesBlur, let completion),
+                 .standaloneView(let view, _, let usesBlur, let completion):
+                guard let frame = textLayout.inlineFrames[itemIndex] ?? textLayout.standaloneFrames[itemIndex] else {
+                    continue
+                }
+                standaloneViewLayouts.append(StandaloneViewLayout(
+                    view: view,
+                    frame: frame,
+                    usesBlur: usesBlur,
+                    startTime: itemDelay,
+                    endTime: itemDelay + itemDuration,
+                    completion: completion
                 ))
+                if usesBlur {
+                    descriptions.append(makeViewDescription(
+                        view: view,
+                        itemIndex: itemIndex,
+                        frame: frame,
+                        viewportHeight: layoutViewportSize.height,
+                        delay: itemDelay,
+                        rasters: &rasters
+                    ))
+                }
+            case .end:
+                continue
             }
+            itemHeights.append(AnimationItemHeight(delay: itemDelay, height: textLayout.itemHeights[itemIndex]!))
         }
 
         let contentSegments = makeContentSegments(
@@ -352,7 +335,7 @@ enum AnimationAtlasBuilder {
         var height: CGFloat = 0
         var index = 0
         while index < items.count {
-            if case .standaloneView(let view, _, _) = items[index] {
+            if case .standaloneView(let view, _, _, _) = items[index] {
                 height += max(0, view.bounds.height) + lineSpacing
                 index += 1
                 continue
@@ -420,13 +403,9 @@ enum AnimationAtlasBuilder {
             let segmentIndex = contentOffsets.lastIndex {
                 layout.frame.midY >= $0
             } ?? 0
-            let localFrame = layout.frame.offsetBy(dx: 0, dy: -contentOffsets[segmentIndex])
-            layoutsBySegment[segmentIndex].append(StandaloneViewLayout(
-                view: layout.view,
-                frame: localFrame,
-                endTime: layout.endTime,
-                completion: layout.completion
-            ))
+            var localLayout = layout
+            localLayout.frame.origin.y -= contentOffsets[segmentIndex]
+            layoutsBySegment[segmentIndex].append(localLayout)
         }
 
         return contentOffsets.enumerated().map { index, contentOffset in
@@ -458,7 +437,7 @@ enum AnimationAtlasBuilder {
         var index = 0
 
         while index < items.count {
-            if case .standaloneView(let view, let alignment, _) = items[index] {
+            if case .standaloneView(let view, let alignment, _, _) = items[index] {
                 let size = view.bounds.size
                 let width = min(max(0, size.width), viewportSize.width)
                 let height = max(0, size.height)
@@ -691,7 +670,7 @@ enum AnimationAtlasBuilder {
                     range: NSRange(location: attributedText.length, length: text.utf16.count)
                 ))
                 attributedText.append(NSAttributedString(string: text))
-            case .inlineView(let view, let spacing, _):
+            case .inlineView(let view, let spacing, _, _):
                 let size = view.bounds.size
                 if spacing > 0, itemIndex != items.startIndex {
                     appendSpacing(width: spacing)
@@ -1007,15 +986,13 @@ enum AnimationAtlasBuilder {
             )
         }
 
-        // delay 随生成序号严格递增，排序后即实例的生成顺序。
-        let sequenceDelays = descriptions.filter(\.participatesInTimeline).map(\.delay).sorted()
         return AnimationAtlas(
             texture: texture,
             instances: instances,
             itemHeights: itemHeights,
             contentSegments: contentSegments,
             segmentAnimationEnds: segmentAnimationEnds,
-            sequenceDelays: sequenceDelays,
+            sequenceDelays: itemHeights.map(\.delay),
             blurAtlasSize: CGSize(width: blurAtlasWidth, height: blurAtlasHeight),
             itemDuration: itemDuration,
             hasEnd: hasEnd,
