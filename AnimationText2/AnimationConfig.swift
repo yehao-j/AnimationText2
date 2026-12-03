@@ -35,8 +35,8 @@ struct AnimationConfig {
         letterSpacing: CGFloat = 0,
         lineSpacing: CGFloat? = nil,
         showsRandomLineColors: Bool = false,
-        duration: Float = 0.4,
-        stagger: Float = 0.03,
+        duration: Float = 4,
+        stagger: Float = 1.5,
         startDelay: TimeInterval = 0,
         travelDistance: Float = 10,
         maxBlur: Float = 8

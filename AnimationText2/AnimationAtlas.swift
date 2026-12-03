@@ -2,6 +2,44 @@ import CoreText
 import Metal
 import UIKit
 
+/// 控件在 bounds 外仍需显示的左右空间，例如阴影。
+protocol MetalAnimationHorizontalOverflowProviding {
+    var horizontalAnimationOverflow: CGFloat { get }
+}
+
+enum MetalInlineViewShadow {
+    private static let color = UIColor.red.cgColor
+    private static let opacity: Float = 0.65
+    private static let radius: CGFloat = 5
+    private static let offset = CGSize(width: 0, height: 6)
+
+    static let horizontalOverflow = radius * 2
+    static let topOverflow = horizontalOverflow - offset.height
+    static let bottomOverflow = horizontalOverflow + offset.height
+
+    static func apply(to layer: CALayer) {
+        layer.shadowColor = color
+        layer.shadowOpacity = opacity
+        layer.shadowRadius = radius
+        layer.shadowOffset = offset
+        layer.shadowPath = nil
+    }
+
+    static func render(in context: CGContext, scale: CGFloat, drawContent: () -> Void) {
+        context.saveGState()
+        // 图集的 Y 轴朝上，阴影偏移和半径使用像素单位。
+        context.setShadow(
+            offset: CGSize(width: offset.width * scale, height: -offset.height * scale),
+            blur: radius * scale,
+            color: color.copy(alpha: CGFloat(opacity))
+        )
+        context.beginTransparencyLayer(auxiliaryInfo: nil)
+        drawContent()
+        context.endTransparencyLayer()
+        context.restoreGState()
+    }
+}
+
 struct AnimationInstance {
     var origin: SIMD2<Float>
     let size: SIMD2<Float>
@@ -17,6 +55,8 @@ struct AnimationInstance {
 struct StandaloneViewLayout {
     let view: UIView
     var frame: CGRect
+    let horizontalOverflow: CGFloat
+    let showsInlineShadow: Bool
     let usesBlur: Bool
     let startTime: Float
     let endTime: Float
@@ -46,6 +86,7 @@ struct AnimationAtlas {
     /// 按动画实例生成顺序排列的 delay；流式追加重建时旧实例沿用这些时刻，保证不重播。
     let sequenceDelays: [Float]
     let blurAtlasSize: CGSize
+    let horizontalRenderPadding: CGFloat
     let itemDuration: Float
     let hasEnd: Bool
     let pixelsPerPoint: Float
@@ -227,9 +268,14 @@ enum AnimationAtlasBuilder {
                 guard let frame = textLayout.inlineFrames[itemIndex] ?? textLayout.standaloneFrames[itemIndex] else {
                     continue
                 }
+                let showsInlineShadow = textLayout.inlineFrames[itemIndex] != nil
+                let viewOverflow = (view as? MetalAnimationHorizontalOverflowProviding)?.horizontalAnimationOverflow ?? 0
+                let overflow = max(viewOverflow, showsInlineShadow ? MetalInlineViewShadow.horizontalOverflow : 0)
                 standaloneViewLayouts.append(StandaloneViewLayout(
                     view: view,
                     frame: frame,
+                    horizontalOverflow: overflow,
+                    showsInlineShadow: showsInlineShadow,
                     usesBlur: usesBlur,
                     startTime: itemDelay,
                     endTime: itemDelay + itemDuration,
@@ -240,7 +286,10 @@ enum AnimationAtlasBuilder {
                         view: view,
                         itemIndex: itemIndex,
                         frame: frame,
+                        horizontalOverflow: overflow,
+                        showsInlineShadow: showsInlineShadow,
                         viewportHeight: layoutViewportSize.height,
+                        contentScale: scale,
                         delay: itemDelay,
                         rasters: &rasters
                     ))
@@ -320,6 +369,7 @@ enum AnimationAtlasBuilder {
             },
             maxBlur: maxBlur,
             itemDuration: itemDuration,
+            viewportWidth: viewportSize.width,
             contentScale: scale,
             device: device
         )
@@ -817,35 +867,56 @@ enum AnimationAtlasBuilder {
         view: UIView,
         itemIndex: Int,
         frame: CGRect,
+        horizontalOverflow: CGFloat,
+        showsInlineShadow: Bool,
         viewportHeight: CGFloat,
+        contentScale: CGFloat,
         delay: Float,
         rasters: inout [RasterKey: Raster]
     ) -> Description {
         view.setNeedsLayout()
         view.layoutIfNeeded()
         let key = RasterKey.view(itemIndex)
-        rasters[key] = Raster(size: frame.size) { context, rect in
+        let topOverflow = showsInlineShadow ? MetalInlineViewShadow.topOverflow : 0
+        let bottomOverflow = showsInlineShadow ? MetalInlineViewShadow.bottomOverflow : 0
+        var snapshotFrame = frame.insetBy(dx: -horizontalOverflow, dy: 0)
+        snapshotFrame.origin.y -= topOverflow
+        snapshotFrame.size.height += topOverflow + bottomOverflow
+        rasters[key] = Raster(size: snapshotFrame.size) { context, rect in
             context.saveGState()
-            context.translateBy(x: rect.minX, y: rect.maxY)
-            context.scaleBy(x: 1, y: -1)
-            UIGraphicsPushContext(context)
-            let drewHierarchy = view.drawHierarchy(
-                in: CGRect(origin: .zero, size: rect.size),
-                afterScreenUpdates: true
-            )
-            UIGraphicsPopContext()
-            if !drewHierarchy {
-                view.layer.render(in: context)
+            context.clip(to: rect)
+            let drawView = {
+                context.saveGState()
+                context.translateBy(x: rect.minX + horizontalOverflow, y: rect.maxY - topOverflow)
+                context.scaleBy(x: 1, y: -1)
+                if view is MetalAnimationHorizontalOverflowProviding {
+                    // drawHierarchy 会把控件自身 bounds 外的阴影切掉。
+                    view.layer.render(in: context)
+                } else {
+                    UIGraphicsPushContext(context)
+                    let drewHierarchy = view.drawHierarchy(
+                        in: CGRect(origin: .zero, size: frame.size),
+                        afterScreenUpdates: true
+                    )
+                    UIGraphicsPopContext()
+                    if !drewHierarchy { view.layer.render(in: context) }
+                }
+                context.restoreGState()
+            }
+            if showsInlineShadow {
+                MetalInlineViewShadow.render(in: context, scale: contentScale, drawContent: drawView)
+            } else {
+                drawView()
             }
             context.restoreGState()
         }
         return Description(
             key: key,
             bounds: CGRect(
-                x: frame.minX,
-                y: viewportHeight - frame.maxY,
-                width: frame.width,
-                height: frame.height
+                x: snapshotFrame.minX,
+                y: viewportHeight - snapshotFrame.maxY,
+                width: snapshotFrame.width,
+                height: snapshotFrame.height
             ),
             delay: delay,
             participatesInTimeline: true,
@@ -862,6 +933,7 @@ enum AnimationAtlasBuilder {
         hasEnd: Bool,
         maxBlur: Float,
         itemDuration: Float,
+        viewportWidth: CGFloat,
         contentScale: CGFloat,
         device: MTLDevice
     ) throws -> AnimationAtlas {
@@ -996,6 +1068,16 @@ enum AnimationAtlasBuilder {
             )
         }
 
+        // 以实际绘制范围为准，包含阴影、模糊以及比排版边缘更宽的字形。
+        let nativeOverflow = contentSegments.lazy.flatMap(\.standaloneViewLayouts).reduce(CGFloat.zero) { padding, layout in
+            max(padding, layout.horizontalOverflow - layout.frame.minX, layout.frame.maxX + layout.horizontalOverflow - viewportWidth)
+        }
+        let renderOverflow = instances.reduce(nativeOverflow) { padding, instance in
+            let minX = CGFloat(instance.origin.x)
+            let maxX = minX + CGFloat(instance.size.x)
+            return max(padding, -minX, maxX - viewportWidth)
+        }
+
         return AnimationAtlas(
             texture: texture,
             instances: instances,
@@ -1004,6 +1086,7 @@ enum AnimationAtlasBuilder {
             segmentAnimationEnds: segmentAnimationEnds,
             sequenceDelays: itemHeights.map(\.delay),
             blurAtlasSize: CGSize(width: blurAtlasWidth, height: blurAtlasHeight),
+            horizontalRenderPadding: ceil(renderOverflow * contentScale) / contentScale,
             itemDuration: itemDuration,
             hasEnd: hasEnd,
             pixelsPerPoint: Float(contentScale),

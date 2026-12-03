@@ -104,13 +104,17 @@ private extension Unicode.Scalar {
 
 final class MetalAnimationView: UIView {
     private var metalViews: [MetalContentView] = []
+    private let contentViewport = UIView()
     private let contentHeight: CGFloat
+    private var horizontalRenderPadding: CGFloat = 0
+    private var bottomRenderPadding: CGFloat = 0
     private var device: MTLDevice?
     private var renderer: AnimationRenderer?
     private var storedItems: [MetalAnimationItem] = []
     private var lastContentScale: CGFloat = 0
     private var lastReportedContentHeight: CGFloat?
     private var completedSegmentIndexes: Set<Int> = []
+    private var restoreClippingWorkItem: DispatchWorkItem?
 
     private var didReportAnimationComplete = false
     private var playbackID = UUID()
@@ -176,12 +180,27 @@ final class MetalAnimationView: UIView {
         }
         super.init(frame: frameRect)
         backgroundColor = .clear
+        addSubview(contentViewport)
+        updateContentViewport()
         configureRenderer()
         appendMetalView()
     }
 
     required init(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateContentViewport()
+    }
+
+    private func updateContentViewport() {
+        // 扩展裁切范围，同时让子视图继续使用原来的排版坐标。
+        var viewport = bounds.insetBy(dx: -horizontalRenderPadding, dy: 0)
+        viewport.size.height += bottomRenderPadding
+        contentViewport.bounds = viewport
+        contentViewport.center = CGPoint(x: viewport.midX, y: viewport.midY)
     }
 
     /// 流式追加 item（文本拆分由外部完成）。已显示的内容不重播，新 item 接续当前动画
@@ -204,7 +223,7 @@ final class MetalAnimationView: UIView {
     func layoutItemsIfNeeded() {
         guard isRenderingEnabled, fadeAnimator == nil, let renderer, !items.isEmpty,
               bounds.width > 0, contentHeight > 0 else { return }
-        let contentScale = metalViews[0].contentScaleFactor
+        let contentScale = metalViews[0].renderScale
         guard needsContentLayout || contentScale != lastContentScale else { return }
         let preservingTimeline = needsContentLayout && canPreserveTimeline
 
@@ -217,10 +236,17 @@ final class MetalAnimationView: UIView {
                 contentScale: contentScale,
                 preservingTimeline: preservingTimeline
             )
-            updateMetalViews(with: contentSegments, preservingTimeline: preservingTimeline)
             lastContentScale = contentScale
             needsContentLayout = false
             canPreserveTimeline = true
+            restoreClippingWorkItem?.cancel()
+            restoreClippingWorkItem = nil
+            contentViewport.clipsToBounds = false
+            horizontalRenderPadding = renderer.horizontalRenderPadding
+            let hasInlineShadow = contentSegments.contains { $0.standaloneViewLayouts.contains(where: \.showsInlineShadow) }
+            bottomRenderPadding = hasInlineShadow ? MetalInlineViewShadow.bottomOverflow : 0
+            updateContentViewport()
+            updateMetalViews(with: contentSegments, preservingTimeline: preservingTimeline)
         } catch {
             onError?(error.localizedDescription)
         }
@@ -280,8 +306,13 @@ final class MetalAnimationView: UIView {
         lastContentScale = 0
         lastReportedContentHeight = nil
         completedSegmentIndexes.removeAll()
+        restoreClippingWorkItem?.cancel()
+        restoreClippingWorkItem = nil
         didReportAnimationComplete = false
-        clipsToBounds = false
+        contentViewport.clipsToBounds = false
+        horizontalRenderPadding = 0
+        bottomRenderPadding = 0
+        updateContentViewport()
         renderer?.reset()
         metalViews.forEach {
             $0.isPaused = true
@@ -315,15 +346,16 @@ final class MetalAnimationView: UIView {
             }
             guard self.completedSegmentIndexes.count == self.metalViews.count else { return }
             self.metalViews.forEach { $0.isPaused = true }
-            guard !self.needsContentLayout, !self.didReportAnimationComplete else { return }
-            self.didReportAnimationComplete = true
-            let expectedPlayback = self.playbackID
-            self.onAnimationComplete?()
-            
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-                guard let self, self.playbackID == expectedPlayback, self.fadeAnimator == nil else { return }
-                self.clipsToBounds = true
+            guard !self.needsContentLayout else { return }
+            let restoreClipping = DispatchWorkItem { [weak self] in
+                guard let self, self.fadeAnimator == nil else { return }
+                self.contentViewport.clipsToBounds = true
             }
+            self.restoreClippingWorkItem = restoreClipping
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: restoreClipping)
+            guard !self.didReportAnimationComplete else { return }
+            self.didReportAnimationComplete = true
+            self.onAnimationComplete?()
         }
         renderer?.onItemAnimationStart = { [weak self] height in
             guard let self else { return }
@@ -349,7 +381,7 @@ final class MetalAnimationView: UIView {
             self?.layoutItemsIfNeeded()
         }
         metalViews.append(metalView)
-        addSubview(metalView)
+        contentViewport.addSubview(metalView)
         return metalView
     }
 
@@ -368,12 +400,13 @@ final class MetalAnimationView: UIView {
         var y: CGFloat = 0
         for (index, segment) in contentSegments.enumerated() {
             let metalView = metalViews[index]
-            metalView.frame.origin.y = y
+            metalView.frame = CGRect(x: 0, y: y, width: bounds.width, height: contentHeight)
             metalView.applyStandaloneViewLayouts(
                 segment.standaloneViewLayouts,
                 preservingTimeline: preservingTimeline
             )
             metalView.isPaused = false
+            metalView.updateRenderFrame(horizontalPadding: horizontalRenderPadding)
             y += segment.visibleHeight + configuration.resolvedLineSpacing
         }
     }
@@ -390,8 +423,16 @@ final class MetalAnimationView: UIView {
     }
 }
 
-private final class MetalContentView: MTKView, MTKViewDelegate {
+private final class MetalContentView: UIView, MTKViewDelegate {
     var onNeedsLayout: (() -> Void)?
+    var renderScale: CGFloat { renderView.contentScaleFactor }
+    var isPaused: Bool {
+        get { renderView.isPaused }
+        set { renderView.isPaused = newValue }
+    }
+
+    private let renderView: MTKView
+    private let standaloneContentView = UIView()
     private let renderer: AnimationRenderer?
     private let segmentIndex: Int
     private var standaloneViewLayouts: [StandaloneViewLayout] = []
@@ -406,39 +447,38 @@ private final class MetalContentView: MTKView, MTKViewDelegate {
     ) {
         self.renderer = renderer
         self.segmentIndex = segmentIndex
-        super.init(frame: frameRect, device: device)
-        colorPixelFormat = .bgra8Unorm
-        clipsToBounds = true
-        clearColor = MTLClearColor(red: 0.965, green: 0.957, blue: 0.935, alpha: 1)
-        framebufferOnly = true
-        enableSetNeedsDisplay = false
-        isPaused = false
-        preferredFramesPerSecond = 60
-        delegate = self
+        renderView = MTKView(frame: CGRect(origin: .zero, size: frameRect.size), device: device)
+        super.init(frame: frameRect)
+        renderView.colorPixelFormat = .bgra8Unorm
+        renderView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        renderView.isOpaque = false
+        renderView.backgroundColor = .clear
+        renderView.isUserInteractionEnabled = false
+        renderView.framebufferOnly = true
+        renderView.enableSetNeedsDisplay = false
+        renderView.isPaused = false
+        renderView.preferredFramesPerSecond = 60
+        renderView.delegate = self
+        addSubview(renderView)
+
+        standaloneContentView.frame = bounds
+        standaloneContentView.clipsToBounds = true
+        addSubview(standaloneContentView)
     }
 
     required init(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override var backgroundColor: UIColor? {
-        didSet {
-            guard let backgroundColor else {
-                clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-                return
-            }
-            var red: CGFloat = 0
-            var green: CGFloat = 0
-            var blue: CGFloat = 0
-            var alpha: CGFloat = 0
-            guard backgroundColor.getRed(&red, green: &green, blue: &blue, alpha: &alpha) else { return }
-            clearColor = MTLClearColor(
-                red: Double(red),
-                green: Double(green),
-                blue: Double(blue),
-                alpha: Double(alpha)
-            )
+    func updateRenderFrame(horizontalPadding: CGFloat) {
+        let renderBounds = bounds.insetBy(dx: -horizontalPadding, dy: 0)
+        var nativeBounds = renderBounds
+        if standaloneViewLayouts.contains(where: \.showsInlineShadow) {
+            nativeBounds.size.height += MetalInlineViewShadow.bottomOverflow
         }
+        standaloneContentView.bounds = nativeBounds
+        standaloneContentView.center = CGPoint(x: nativeBounds.midX, y: nativeBounds.midY)
+        renderView.frame = renderBounds
     }
 
     func applyStandaloneViewLayouts(
@@ -447,7 +487,7 @@ private final class MetalContentView: MTKView, MTKViewDelegate {
     ) {
         standaloneViewLayouts = layouts
         // 这一分段的所有帧按事务呈现，避免异步帧抢在交接帧之前显示。
-        presentsWithTransaction = !layouts.isEmpty
+        renderView.presentsWithTransaction = !layouts.isEmpty
         layoutStandaloneViews(preservingTimeline: preservingTimeline)
     }
 
@@ -462,7 +502,7 @@ private final class MetalContentView: MTKView, MTKViewDelegate {
         completedViews.removeAll()
         standaloneContainers.values.forEach { $0.removeFromSuperview() }
         standaloneContainers.removeAll()
-        presentsWithTransaction = false
+        renderView.presentsWithTransaction = false
     }
 
     private func layoutStandaloneViews(preservingTimeline: Bool) {
@@ -483,12 +523,17 @@ private final class MetalContentView: MTKView, MTKViewDelegate {
                 container = UIView()
                 container.isHidden = true
                 container.addSubview(layout.view)
-                addSubview(container)
+                standaloneContentView.addSubview(container)
                 standaloneContainers[identifier] = container
                 newIdentifiers.insert(identifier)
             }
             container.bounds.size = layout.frame.size
             container.center = CGPoint(x: layout.frame.midX, y: layout.frame.midY)
+            if layout.showsInlineShadow {
+                MetalInlineViewShadow.apply(to: container.layer)
+            } else {
+                container.layer.shadowOpacity = 0
+            }
             layout.view.center = CGPoint(x: container.bounds.midX, y: container.bounds.midY)
             layout.view.setNeedsLayout()
             layout.view.layoutIfNeeded()
@@ -542,6 +587,11 @@ private final class MetalContentView: MTKView, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
-        renderer?.draw(in: view, segmentIndex: segmentIndex, updateViews: updateViews)
+        renderer?.draw(
+            in: view,
+            segmentIndex: segmentIndex,
+            horizontalRenderPadding: -view.frame.minX,
+            updateViews: updateViews
+        )
     }
 }

@@ -8,6 +8,7 @@ struct AnimationUniforms {
     var duration: Float
     var travelDistance: Float
     var maxBlurInPixels: Float
+    var renderOffsetX: Float
     var renderOffsetY: Float
     var viewportSize: SIMD2<Float>
     var atlasTexelSize: SIMD2<Float>
@@ -28,11 +29,11 @@ final class AnimationRenderer: NSObject {
     private var instanceBuffer: MTLBuffer?
     private var horizontalTexture: MTLTexture?
     private var configuration = AnimationConfig()
-    private var viewportSize = CGSize.zero
     private var startTime = CACurrentMediaTime()
     private var nextItemHeightIndex = 0
     private var completionReported: [Bool] = []
     var debugInstanceCount: Int { atlas?.instances.count ?? 0 }
+    var horizontalRenderPadding: CGFloat { atlas?.horizontalRenderPadding ?? 0 }
     private var performanceMonitor = PerformanceMonitor()
 
     init(device: MTLDevice, pixelFormat: MTLPixelFormat) throws {
@@ -102,7 +103,6 @@ final class AnimationRenderer: NSObject {
         )
         self.atlas = atlas
         self.configuration = configuration
-        self.viewportSize = viewportSize
         completionReported = [Bool](repeating: false, count: atlas.contentSegments.count)
         if !preservingTimeline { replay() }
         return atlas.contentSegments
@@ -126,6 +126,7 @@ final class AnimationRenderer: NSObject {
     func draw(
         in view: MTKView,
         segmentIndex: Int,
+        horizontalRenderPadding: CGFloat,
         updateViews: (Float, Float) -> [() -> Void]
     ) {
         guard !isRenderingSuspended, let atlas, atlas.contentSegments.indices.contains(segmentIndex) else { return }
@@ -155,6 +156,7 @@ final class AnimationRenderer: NSObject {
             guard let instanceBuffer, let horizontalTexture = horizontalTexture(for: atlas),
                   encodeInstances(
                     in: view, atlas: atlas, segment: contentSegment, elapsed: elapsed,
+                    horizontalRenderPadding: horizontalRenderPadding,
                     instanceBuffer: instanceBuffer, horizontalTexture: horizontalTexture,
                     commandBuffer: commandBuffer, renderPassDescriptor: renderPassDescriptor
                   ) else { return }
@@ -192,6 +194,7 @@ final class AnimationRenderer: NSObject {
         atlas: AnimationAtlas,
         segment contentSegment: AnimationContentSegment,
         elapsed: Float,
+        horizontalRenderPadding: CGFloat,
         instanceBuffer: MTLBuffer,
         horizontalTexture: MTLTexture,
         commandBuffer: MTLCommandBuffer,
@@ -215,8 +218,9 @@ final class AnimationRenderer: NSObject {
             duration: atlas.itemDuration,
             travelDistance: configuration.travelDistance,
             maxBlurInPixels: atlas.maxBlur * atlas.pixelsPerPoint,
+            renderOffsetX: Float(horizontalRenderPadding),
             renderOffsetY: Float(contentSegment.renderOffsetY),
-            viewportSize: SIMD2(Float(viewportSize.width), Float(viewportSize.height)),
+            viewportSize: SIMD2(Float(view.bounds.width), Float(view.bounds.height)),
             atlasTexelSize: SIMD2(
                 1 / Float(atlas.texture.width),
                 1 / Float(atlas.texture.height)

@@ -18,6 +18,7 @@ struct AnimationUniforms {
     float duration;
     float travelDistance;
     float maxBlurInPixels;
+    float renderOffsetX;
     float renderOffsetY;
     float2 viewportSize;
     float2 atlasTexelSize;
@@ -61,6 +62,7 @@ VertexOut animatedInstanceVertex(
         out.uvMax = instance.blurUVOrigin + instance.blurUVSize;
         const float easedProgress = 1.0 - pow(1.0 - progress, 3.0);
         float2 position = instance.origin + corner * instance.size;
+        position.x += uniforms.renderOffsetX;
         position.y += uniforms.renderOffsetY;
         position.y -= (1.0 - easedProgress) * uniforms.travelDistance;
         out.position = float4(position / uniforms.viewportSize * 2.0 - 1.0, 0, 1);
