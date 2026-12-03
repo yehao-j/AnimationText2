@@ -12,6 +12,8 @@ struct AnimationUniforms {
     var renderOffsetY: Float
     var viewportSize: SIMD2<Float>
     var atlasTexelSize: SIMD2<Float>
+    var visibleHeightInPixels: Float
+    var segmentIndex: Int32
 }
 
 final class AnimationRenderer: NSObject {
@@ -155,7 +157,7 @@ final class AnimationRenderer: NSObject {
         } else {
             guard let instanceBuffer, let horizontalTexture = horizontalTexture(for: atlas),
                   encodeInstances(
-                    in: view, atlas: atlas, segment: contentSegment, elapsed: elapsed,
+                    in: view, atlas: atlas, segmentIndex: segmentIndex, elapsed: elapsed,
                     horizontalRenderPadding: horizontalRenderPadding,
                     instanceBuffer: instanceBuffer, horizontalTexture: horizontalTexture,
                     commandBuffer: commandBuffer, renderPassDescriptor: renderPassDescriptor
@@ -192,7 +194,7 @@ final class AnimationRenderer: NSObject {
     private func encodeInstances(
         in view: MTKView,
         atlas: AnimationAtlas,
-        segment contentSegment: AnimationContentSegment,
+        segmentIndex: Int,
         elapsed: Float,
         horizontalRenderPadding: CGFloat,
         instanceBuffer: MTLBuffer,
@@ -213,18 +215,26 @@ final class AnimationRenderer: NSObject {
             return false
         }
 
+        let contentSegment = atlas.contentSegments[segmentIndex]
+        let scaleY = view.drawableSize.height / view.bounds.height
+        let visibleHeightInPixels = min(
+            view.drawableSize.height,
+            max(0, ceil(contentSegment.visibleHeight * scaleY))
+        )
         var uniforms = AnimationUniforms(
             time: elapsed,
             duration: atlas.itemDuration,
             travelDistance: configuration.travelDistance,
             maxBlurInPixels: atlas.maxBlur * atlas.pixelsPerPoint,
             renderOffsetX: Float(horizontalRenderPadding),
-            renderOffsetY: Float(contentSegment.renderOffsetY),
+            renderOffsetY: Float(contentSegment.renderOffsetY + contentSegment.snapshotBottomPadding),
             viewportSize: SIMD2(Float(view.bounds.width), Float(view.bounds.height)),
             atlasTexelSize: SIMD2(
                 1 / Float(atlas.texture.width),
                 1 / Float(atlas.texture.height)
-            )
+            ),
+            visibleHeightInPixels: Float(visibleHeightInPixels),
+            segmentIndex: Int32(segmentIndex)
         )
 
         horizontalEncoder.setRenderPipelineState(horizontalPipelineState)
@@ -254,16 +264,11 @@ final class AnimationRenderer: NSObject {
             return false
         }
         verticalEncoder.setRenderPipelineState(verticalPipelineState)
-        let scaleY = view.drawableSize.height / view.bounds.height
-        verticalEncoder.setScissorRect(MTLScissorRect(
-            x: 0,
-            y: 0,
-            width: Int(view.drawableSize.width),
-            height: min(
-                Int(view.drawableSize.height),
-                max(0, Int(ceil(contentSegment.visibleHeight * scaleY)))
-            )
-        ))
+        if contentSegment.snapshotBottomPadding == 0 {
+            verticalEncoder.setScissorRect(MTLScissorRect(
+                x: 0, y: 0, width: Int(view.drawableSize.width), height: Int(visibleHeightInPixels)
+            ))
+        }
         verticalEncoder.setVertexBuffer(instanceBuffer, offset: 0, index: 0)
         verticalEncoder.setVertexBytes(
             &uniforms,

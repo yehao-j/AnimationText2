@@ -13,7 +13,7 @@ enum MetalInlineViewShadow {
     private static let radius: CGFloat = 5
     private static let offset = CGSize(width: 0, height: 6)
 
-    static let horizontalOverflow = radius * 2
+    static let horizontalOverflow = radius * 3
     static let topOverflow = horizontalOverflow - offset.height
     static let bottomOverflow = horizontalOverflow + offset.height
 
@@ -25,18 +25,18 @@ enum MetalInlineViewShadow {
         layer.shadowPath = nil
     }
 
-    static func render(in context: CGContext, scale: CGFloat, drawContent: () -> Void) {
-        context.saveGState()
-        // 图集的 Y 轴朝上，阴影偏移和半径使用像素单位。
-        context.setShadow(
-            offset: CGSize(width: offset.width * scale, height: -offset.height * scale),
-            blur: radius * scale,
-            color: color.copy(alpha: CGFloat(opacity))
-        )
-        context.beginTransparencyLayer(auxiliaryInfo: nil)
-        drawContent()
-        context.endTransparencyLayer()
-        context.restoreGState()
+    static func render(_ image: UIImage, in context: CGContext, at origin: CGPoint) {
+        let layer = CALayer()
+        layer.bounds.size = image.size
+        layer.contents = image.cgImage
+        layer.contentsScale = image.scale
+        apply(to: layer)
+        // 离屏图集的 base space 使用像素，Y 轴方向与 UIKit 相反。
+        layer.shadowRadius *= image.scale
+        layer.shadowOffset = CGSize(width: offset.width * image.scale, height: -offset.height * image.scale)
+        context.translateBy(x: origin.x, y: origin.y)
+        context.scaleBy(x: 1, y: -1)
+        layer.render(in: context)
     }
 }
 
@@ -50,6 +50,7 @@ struct AnimationInstance {
     let delay: Float
     let endTime: Float
     let hidesAfterAnimation: Float
+    let inlineSegmentIndex: Int32
 }
 
 struct StandaloneViewLayout {
@@ -74,6 +75,8 @@ struct AnimationContentSegment {
     let displayOffsetY: CGFloat
     let visibleHeight: CGFloat
     let standaloneViewLayouts: [StandaloneViewLayout]
+    let nativeBottomPadding: CGFloat
+    let snapshotBottomPadding: CGFloat
 }
 
 struct AnimationAtlas {
@@ -182,6 +185,7 @@ enum AnimationAtlasBuilder {
         let participatesInTimeline: Bool
         /// true 表示动画结束后丢弃 Metal 快照、由真实 view 接管显示；false 则快照保持最终帧。
         let hidesAfterAnimation: Bool
+        let inlineViewCenterY: CGFloat?
     }
 
     static func build(
@@ -351,7 +355,8 @@ enum AnimationAtlasBuilder {
                     ),
                     delay: 0,
                     participatesInTimeline: false,
-                    hidesAfterAnimation: false
+                    hidesAfterAnimation: false,
+                    inlineViewCenterY: nil
                 )
             }
             descriptions.insert(contentsOf: backgrounds, at: 0)
@@ -466,12 +471,15 @@ enum AnimationAtlasBuilder {
             let visibleHeight = index + 1 < contentOffsets.count
                 ? contentOffsets[index + 1] - contentOffset
                 : segmentHeight
+            let layouts = layoutsBySegment[index]
             return AnimationContentSegment(
                 contentOffsetY: contentOffset,
                 renderOffsetY: contentOffset + segmentHeight - layoutHeight,
                 displayOffsetY: CGFloat(index) * lineSpacing,
                 visibleHeight: visibleHeight,
-                standaloneViewLayouts: layoutsBySegment[index]
+                standaloneViewLayouts: layouts,
+                nativeBottomPadding: layouts.contains(where: \.showsInlineShadow) ? MetalInlineViewShadow.bottomOverflow : 0,
+                snapshotBottomPadding: layouts.contains { $0.showsInlineShadow && $0.usesBlur } ? MetalInlineViewShadow.bottomOverflow : 0
             )
         }
     }
@@ -859,7 +867,8 @@ enum AnimationAtlasBuilder {
             bounds: bounds,
             delay: delay,
             participatesInTimeline: true,
-            hidesAfterAnimation: false
+            hidesAfterAnimation: false,
+            inlineViewCenterY: nil
         )
     }
 
@@ -882,31 +891,41 @@ enum AnimationAtlasBuilder {
         var snapshotFrame = frame.insetBy(dx: -horizontalOverflow, dy: 0)
         snapshotFrame.origin.y -= topOverflow
         snapshotFrame.size.height += topOverflow + bottomOverflow
+        let drawView: (CGContext) -> Void = { context in
+            if view is MetalAnimationHorizontalOverflowProviding {
+                // drawHierarchy 会把控件自身 bounds 外的阴影切掉。
+                view.layer.render(in: context)
+            } else {
+                UIGraphicsPushContext(context)
+                let drewHierarchy = view.drawHierarchy(
+                    in: CGRect(origin: .zero, size: frame.size),
+                    afterScreenUpdates: true
+                )
+                UIGraphicsPopContext()
+                if !drewHierarchy { view.layer.render(in: context) }
+            }
+        }
         rasters[key] = Raster(size: snapshotFrame.size) { context, rect in
             context.saveGState()
             context.clip(to: rect)
-            let drawView = {
-                context.saveGState()
+            if showsInlineShadow {
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = contentScale
+                format.preferredRange = .standard
+                let rasterSize = CGSize(
+                    width: ceil(rect.width * contentScale) / contentScale,
+                    height: ceil(rect.height * contentScale) / contentScale
+                )
+                let snapshot = UIGraphicsImageRenderer(size: rasterSize, format: format).image { rendererContext in
+                    let context = rendererContext.cgContext
+                    context.translateBy(x: horizontalOverflow, y: topOverflow)
+                    drawView(context)
+                }
+                MetalInlineViewShadow.render(snapshot, in: context, at: CGPoint(x: rect.minX, y: rect.maxY))
+            } else {
                 context.translateBy(x: rect.minX + horizontalOverflow, y: rect.maxY - topOverflow)
                 context.scaleBy(x: 1, y: -1)
-                if view is MetalAnimationHorizontalOverflowProviding {
-                    // drawHierarchy 会把控件自身 bounds 外的阴影切掉。
-                    view.layer.render(in: context)
-                } else {
-                    UIGraphicsPushContext(context)
-                    let drewHierarchy = view.drawHierarchy(
-                        in: CGRect(origin: .zero, size: frame.size),
-                        afterScreenUpdates: true
-                    )
-                    UIGraphicsPopContext()
-                    if !drewHierarchy { view.layer.render(in: context) }
-                }
-                context.restoreGState()
-            }
-            if showsInlineShadow {
-                MetalInlineViewShadow.render(in: context, scale: contentScale, drawContent: drawView)
-            } else {
-                drawView()
+                drawView(context)
             }
             context.restoreGState()
         }
@@ -920,7 +939,8 @@ enum AnimationAtlasBuilder {
             ),
             delay: delay,
             participatesInTimeline: true,
-            hidesAfterAnimation: true
+            hidesAfterAnimation: true,
+            inlineViewCenterY: showsInlineShadow ? frame.midY : nil
         )
     }
 
@@ -1033,6 +1053,9 @@ enum AnimationAtlasBuilder {
             let pixelRect = pixelRectsByKey[description.key]!
             let blurPixelRect = blurPixelRects[index]
             let hidesAfterAnimation: Float = description.hidesAfterAnimation ? 1 : 0
+            let inlineSegmentIndex = description.inlineViewCenterY.flatMap { centerY in
+                contentSegments.lastIndex { centerY >= $0.contentOffsetY }
+            }
             let absoluteOrigin = CGPoint(
                 x: description.bounds.minX - paddingInPoints,
                 y: description.bounds.minY - paddingInPoints
@@ -1064,7 +1087,8 @@ enum AnimationAtlasBuilder {
                 endTime: description.participatesInTimeline
                     ? description.delay + itemDuration
                     : -.greatestFiniteMagnitude,
-                hidesAfterAnimation: hidesAfterAnimation
+                hidesAfterAnimation: hidesAfterAnimation,
+                inlineSegmentIndex: Int32(inlineSegmentIndex ?? -1)
             )
         }
 

@@ -243,8 +243,7 @@ final class MetalAnimationView: UIView {
             restoreClippingWorkItem = nil
             contentViewport.clipsToBounds = false
             horizontalRenderPadding = renderer.horizontalRenderPadding
-            let hasInlineShadow = contentSegments.contains { $0.standaloneViewLayouts.contains(where: \.showsInlineShadow) }
-            bottomRenderPadding = hasInlineShadow ? MetalInlineViewShadow.bottomOverflow : 0
+            bottomRenderPadding = contentSegments.map(\.nativeBottomPadding).max() ?? 0
             updateContentViewport()
             updateMetalViews(with: contentSegments, preservingTimeline: preservingTimeline)
         } catch {
@@ -406,7 +405,7 @@ final class MetalAnimationView: UIView {
                 preservingTimeline: preservingTimeline
             )
             metalView.isPaused = false
-            metalView.updateRenderFrame(horizontalPadding: horizontalRenderPadding)
+            metalView.updateRenderFrame(horizontalPadding: horizontalRenderPadding, segment: segment)
             y += segment.visibleHeight + configuration.resolvedLineSpacing
         }
     }
@@ -470,12 +469,11 @@ private final class MetalContentView: UIView, MTKViewDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func updateRenderFrame(horizontalPadding: CGFloat) {
-        let renderBounds = bounds.insetBy(dx: -horizontalPadding, dy: 0)
+    func updateRenderFrame(horizontalPadding: CGFloat, segment: AnimationContentSegment) {
+        var renderBounds = bounds.insetBy(dx: -horizontalPadding, dy: 0)
         var nativeBounds = renderBounds
-        if standaloneViewLayouts.contains(where: \.showsInlineShadow) {
-            nativeBounds.size.height += MetalInlineViewShadow.bottomOverflow
-        }
+        nativeBounds.size.height += segment.nativeBottomPadding
+        renderBounds.size.height += segment.snapshotBottomPadding
         standaloneContentView.bounds = nativeBounds
         standaloneContentView.center = CGPoint(x: nativeBounds.midX, y: nativeBounds.midY)
         renderView.frame = renderBounds
