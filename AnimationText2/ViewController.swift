@@ -13,13 +13,12 @@ final class ViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = UIColor(red: 0.8, green: 0.8, blue: 0.8, alpha: 1)
         
-
         let metalView = MetalAnimationView(
             frame: CGRect(x: 20, y: 100, width: view.bounds.width - 40, height: 0),
-            contentHeight: 200
-        )
-        metalView.layer.borderWidth = 1
-        metalView.layer.borderColor = UIColor.green.cgColor
+            contentHeight: 200)
+        metalView.backgroundColor = .clear
+//        metalView.layer.borderWidth = 1
+//        metalView.layer.borderColor = UIColor.green.cgColor
         view.addSubview(metalView)
 
         metalView.onRenderedContentHeight = {
@@ -49,8 +48,7 @@ final class ViewController: UIViewController {
             self?.detailLabel.text = "\(snapshot.itemCount) 个动画单元 · 2 draw calls/帧 · 单核 = 100%"
         }
         metalView.onAnimationComplete = { [weak self] in
-            print("--------全部完成")
-            self?.statsLabel.text = "全部入场动画已完成"
+            self?.statsLabel.text = "contentView 动画已结束"
         }
         metalView.onError = { [weak self] message in
             self?.showError(title: "排版失败", message: message)
@@ -216,8 +214,8 @@ private enum DemoText {
             .text("一起"),
             .text(" Animation"),
             .inlineView(inlineViews[1], spacing: 9),
-            .standaloneView(standaloneView, completion: {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            .standaloneView(standaloneView, alignment: .left, completion: {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                     standaloneIndicator.startAnimating()
                 }
             }),
@@ -236,8 +234,8 @@ private enum DemoText {
             .text("中间"),
             .text("\n"),
 
-            .text("原"),
-            .text("生"),
+            .text("静"),
+            .text("态"),
             .inlineView(inlineViews[3]),
             .text("也能"),
             .text("和"),
@@ -253,9 +251,9 @@ private enum DemoText {
         文字、单词和行内视图共用同一时间轴的入场动画。
         Streaming tokens arrive over SSE, and each word animates as it lands.
 
-        所有内容的入场动画都播完后，触发一次完成回调。
+        每个 contentView 在自身动画全部播完后各触发一次完成回调。
         Extra batches keep appending to the timeline without replaying earlier items.
-        全部完成后暂停绘制。
+        完成后该 contentView 会独立暂停，不再占用每帧的绘制开销。
         """
         let bodyItems = MetalAnimationItem.tokenize(content)
         var batches = [prefix]

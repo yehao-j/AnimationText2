@@ -157,7 +157,7 @@ enum AnimationAtlasBuilder {
         let lineHeight = configuration.resolvedLineHeight
         let textColor = configuration.textColor
         let letterSpacing = configuration.letterSpacing
-        let lineSpacing = configuration.lineSpacing
+        let lineSpacing = configuration.resolvedLineSpacing
         let showsRandomLineColors = configuration.showsRandomLineColors
         let maxBlur = max(0, configuration.maxBlur)
         let itemDuration = configuration.resolvedDuration
@@ -177,6 +177,7 @@ enum AnimationAtlasBuilder {
         let measuredContentHeight = measureContentHeight(
             items: items,
             font: font,
+            textAlignment: configuration.textAlignment,
             lineHeight: lineHeight,
             textColor: textColor,
             letterSpacing: letterSpacing,
@@ -194,6 +195,7 @@ enum AnimationAtlasBuilder {
         let textLayout = layoutText(
             items: items,
             font: font,
+            textAlignment: configuration.textAlignment,
             lineHeight: lineHeight,
             textColor: textColor,
             letterSpacing: letterSpacing,
@@ -326,6 +328,7 @@ enum AnimationAtlasBuilder {
     private static func measureContentHeight(
         items: [MetalAnimationItem],
         font: UIFont,
+        textAlignment: NSTextAlignment,
         lineHeight: CGFloat,
         textColor: UIColor,
         letterSpacing: CGFloat,
@@ -350,6 +353,7 @@ enum AnimationAtlasBuilder {
                 items: items,
                 range: segmentStart..<index,
                 font: font,
+                textAlignment: textAlignment,
                 lineHeight: lineHeight,
                 letterSpacing: letterSpacing,
                 lineSpacing: lineSpacing,
@@ -425,6 +429,7 @@ enum AnimationAtlasBuilder {
     private static func layoutText(
         items: [MetalAnimationItem],
         font: UIFont,
+        textAlignment: NSTextAlignment,
         lineHeight: CGFloat,
         textColor: UIColor,
         letterSpacing: CGFloat,
@@ -472,6 +477,7 @@ enum AnimationAtlasBuilder {
                 items: items,
                 range: segmentStart..<index,
                 font: font,
+                textAlignment: textAlignment,
                 lineHeight: lineHeight,
                 textColor: textColor,
                 letterSpacing: letterSpacing,
@@ -502,6 +508,7 @@ enum AnimationAtlasBuilder {
         items: [MetalAnimationItem],
         range: Range<Int>,
         font: UIFont,
+        textAlignment: NSTextAlignment,
         lineHeight: CGFloat,
         textColor: UIColor,
         letterSpacing: CGFloat,
@@ -514,6 +521,7 @@ enum AnimationAtlasBuilder {
             items: items,
             range: range,
             font: font,
+            textAlignment: textAlignment,
             lineHeight: lineHeight,
             letterSpacing: letterSpacing,
             lineSpacing: lineSpacing,
@@ -643,6 +651,7 @@ enum AnimationAtlasBuilder {
         items: [MetalAnimationItem],
         range: Range<Int>,
         font: UIFont,
+        textAlignment: NSTextAlignment,
         lineHeight: CGFloat,
         letterSpacing: CGFloat,
         lineSpacing: CGFloat,
@@ -690,6 +699,7 @@ enum AnimationAtlasBuilder {
         }
 
         let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.alignment = textAlignment
         paragraphStyle.minimumLineHeight = lineHeight
         paragraphStyle.maximumLineHeight = lineHeight
         paragraphStyle.lineSpacing = lineSpacing

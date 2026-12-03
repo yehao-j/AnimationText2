@@ -17,6 +17,8 @@ final class AnimationRenderer: NSObject {
     var onStats: ((PerformanceSnapshot) -> Void)?
     var onSegmentComplete: ((Int) -> Void)?
     var onItemAnimationStart: ((CGFloat) -> Void)?
+    /// 淡出时保留最后呈现的画面，同时拦截 MTKView 尺寸变化触发的手动重绘。
+    var isRenderingSuspended = false
 
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
@@ -111,12 +113,22 @@ final class AnimationRenderer: NSObject {
         nextItemHeightIndex = 0
     }
 
+    func reset() {
+        isRenderingSuspended = false
+        atlas = nil
+        instanceBuffer = nil
+        horizontalTexture = nil
+        completionReported = []
+        performanceMonitor = PerformanceMonitor()
+        replay()
+    }
+
     func draw(
         in view: MTKView,
         segmentIndex: Int,
         updateViews: (Float, Float) -> [() -> Void]
     ) {
-        guard let atlas, atlas.contentSegments.indices.contains(segmentIndex) else { return }
+        guard !isRenderingSuspended, let atlas, atlas.contentSegments.indices.contains(segmentIndex) else { return }
         let contentSegment = atlas.contentSegments[segmentIndex]
         let now = CACurrentMediaTime()
         let elapsed = Float(now - startTime)
@@ -126,7 +138,7 @@ final class AnimationRenderer: NSObject {
                 guard itemHeight.delay <= max(0, elapsed) else { break }
                 nextItemHeightIndex += 1
                 onItemAnimationStart?(itemHeight.height)
-                guard self.atlas?.texture === atlas.texture else { return }
+                guard !isRenderingSuspended, self.atlas?.texture === atlas.texture else { return }
             }
         }
 
@@ -158,12 +170,16 @@ final class AnimationRenderer: NSObject {
             drawable.present()
             let completions = updateViews(elapsed, configuration.travelDistance)
             CATransaction.commit()
-            completions.forEach { $0() }
+            for completion in completions {
+                guard !isRenderingSuspended else { return }
+                completion()
+            }
         } else {
             commandBuffer.present(drawable)
             commandBuffer.commit()
         }
 
+        guard !isRenderingSuspended else { return }
         if segmentIndex == 0,
            let snapshot = performanceMonitor.frameRendered(at: now, itemCount: atlas.itemHeights.count) {
             onStats?(snapshot)
@@ -262,7 +278,7 @@ final class AnimationRenderer: NSObject {
     }
 
     private func reportCompletion(of segmentIndex: Int, in atlas: AnimationAtlas, at elapsed: Float) {
-        guard self.atlas?.texture === atlas.texture,
+        guard !isRenderingSuspended, self.atlas?.texture === atlas.texture,
               atlas.hasEnd,
               segmentIndex != 0 || nextItemHeightIndex == atlas.itemHeights.count,
               !completionReported[segmentIndex],

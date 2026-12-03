@@ -1,45 +1,49 @@
 import UIKit
 
 /// 每个 MetalAnimationView 独立使用的排版与动画配置；未指定的参数沿用默认值。
-public struct AnimationConfig {
+struct AnimationConfig {
     /// 文本颜色。
-    public var textColor: UIColor
+    var textColor: UIColor
     /// 文本字体。
-    public var font: UIFont
-    /// 普通文本行的固定行高（pt）；nil 表示使用当前 font.lineHeight 向上取整的值。
-    public var lineHeight: CGFloat?
+    var font: UIFont
+    /// 文本段落对齐方式；默认左对齐。
+    var textAlignment: NSTextAlignment
+    /// 普通文本行的固定行高覆盖（pt）；nil 表示按当前语言和 font 计算行高。外部请读取 resolvedLineHeight。
+    private var lineHeight: CGFloat?
     /// 字符间距（pt）。
-    public var letterSpacing: CGFloat
-    /// 相邻文本行之间的额外间距（pt）。
-    public var lineSpacing: CGFloat
+    var letterSpacing: CGFloat
+    /// 相邻文本行之间的额外间距覆盖（pt）；nil 表示按当前语言和 font 计算。外部请读取 resolvedLineSpacing。
+    private var lineSpacing: CGFloat?
     /// 是否绘制随机行背景色；颜色生成后保持不变，透明度为 0.5。
-    public var showsRandomLineColors: Bool
+    var showsRandomLineColors: Bool
     /// 单个动画单元的入场时长（秒）；0 跳过入场效果，负数按 0 处理，非有限值使用默认值。
-    public var duration: Float
+    var duration: Float
     /// 相邻动画单元开始动画的时间间隔（秒）。
-    public var stagger: Float
+    var stagger: Float
     /// 动画开始前的延迟时间（秒）。
-    public var startDelay: TimeInterval
+    var startDelay: TimeInterval
     /// 动画单元在开始时的垂直偏移距离（pt）。
-    public var travelDistance: Float
+    var travelDistance: Float
     /// 最大模糊半径（pt）；0 表示无模糊。
-    public var maxBlur: Float
+    var maxBlur: Float
 
-    public init(
-        textColor: UIColor = UIColor(red: 0.09, green: 0.10, blue: 0.11, alpha: 1),
-        font: UIFont = .systemFont(ofSize: 17, weight: .regular),
+    init(
+        textColor: UIColor = UIColor.black.alpha(0.6),
+        font: UIFont = Font.animationFont,
+        textAlignment: NSTextAlignment = .left,
         lineHeight: CGFloat? = nil,
         letterSpacing: CGFloat = 0,
-        lineSpacing: CGFloat = 0,
+        lineSpacing: CGFloat? = nil,
         showsRandomLineColors: Bool = false,
-        duration: Float = 0.5,
-        stagger: Float = 0.2,
+        duration: Float = 0.4,
+        stagger: Float = 0.03,
         startDelay: TimeInterval = 0,
         travelDistance: Float = 10,
         maxBlur: Float = 8
     ) {
         self.textColor = textColor
         self.font = font
+        self.textAlignment = textAlignment
         self.lineHeight = lineHeight
         self.letterSpacing = letterSpacing
         self.lineSpacing = lineSpacing
@@ -51,9 +55,30 @@ public struct AnimationConfig {
         self.maxBlur = maxBlur
     }
 
-    /// 排版实际使用的行高（pt）：优先使用指定的 lineHeight；为 nil 时取当前字体行高向上取整。
-    /// 每次读取时计算，因此未指定固定行高时会随 font 变化，不修改原始配置。
-    var resolvedLineHeight: CGFloat { lineHeight ?? ceil(font.lineHeight) }
+    /// 运行时语言：优先使用 App 内选定语言，未设置时回退到系统首选语言。
+    static var isEnglish: Bool {
+        let langCode = UserDefaults.standard.string(forKey: "app_language")
+            ?? Bundle.main.preferredLocalizations.first ?? ""
+        return langCode.lowercased().hasPrefix("en")
+    }
+
+    /// 根据字体计算默认行高（pt）：英文为字号的 1.55 倍向上取整，其他语言使用字体行高。
+    /// 每次调用时计算，以跟随运行时语言变化。
+    static func lineHeight(for font: UIFont) -> CGFloat {
+        isEnglish ? ceil(font.pointSize * 1.55) : font.lineHeight
+    }
+
+    /// 排版实际使用的行高（pt）：英文为字号的 1.55 倍向上取整，其他语言使用字体行高。
+    /// 显式指定的 lineHeight 优先；每次读取时计算，以跟随运行时语言变化。
+    var resolvedLineHeight: CGFloat {
+        lineHeight ?? Self.lineHeight(for: font)
+    }
+
+    /// 英文行距固定为 5pt；其他语言按字体行高的 0.45 倍取整。
+    /// 显式指定的 lineSpacing 优先；每次读取时计算，以跟随运行时语言变化。
+    var resolvedLineSpacing: CGFloat {
+        lineSpacing ?? (Self.isEnglish ? 5 : (font.lineHeight * 0.45).rounded())
+    }
 
     /// 动画实际使用的时长（秒）：正常值直接使用，负数按 0 处理，NaN 或无穷大回退到默认时长。
     /// 每次读取时计算，仅提供处理后的值，不修改原始 duration。

@@ -1,13 +1,13 @@
 import MetalKit
 import UIKit
 
-public enum MetalStandaloneViewAlignment {
+enum MetalStandaloneViewAlignment {
     case left
     case center
     case right
 }
 
-public enum MetalAnimationItem {
+enum MetalAnimationItem {
     case text(String)
     /// 作为行内元素紧跟前一个元素排版，直接读取 view.bounds.size，并在当前行内垂直居中；
     /// spacing 为 view 两侧各留出的间距。view 是首个 item 时不加左侧间距；右侧间距用行尾空格
@@ -32,7 +32,20 @@ public enum MetalAnimationItem {
     case end
 }
 
-public extension MetalAnimationItem {
+extension MetalAnimationItem {
+    var hasVisibleContent: Bool {
+        switch self {
+        case .text(let text):
+            return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .inlineView, .standaloneView:
+            return true
+        case .end:
+            return false
+        }
+    }
+}
+
+extension MetalAnimationItem {
     /// 把一段文本拆成动画单元：英文/数字按单词，汉字、标点及其他符号逐字，连续空白合并为一个单元。
     /// 空白单元只参与排版占位，没有可见字形，因此不生成动画实例、不占动画时间槽位。
     static func tokenize(_ text: String) -> [MetalAnimationItem] {
@@ -89,7 +102,7 @@ private extension Unicode.Scalar {
     }
 }
 
-public final class MetalAnimationView: UIView {
+final class MetalAnimationView: UIView {
     private var metalViews: [MetalContentView] = []
     private let contentHeight: CGFloat
     private var device: MTLDevice?
@@ -100,39 +113,48 @@ public final class MetalAnimationView: UIView {
     private var completedSegmentIndexes: Set<Int> = []
 
     private var didReportAnimationComplete = false
+    private var playbackID = UUID()
+    private var fadeAnimator: UIViewPropertyAnimator?
+    private var fadeCompletions: [() -> Void] = []
 
-    private enum PendingLayout {
-        case append
-        case rebuild
-    }
-    private var pendingLayout: PendingLayout?
+    private var needsContentLayout = false
+    private var canPreserveTimeline = false
     private var appendLayoutScheduled = false
 
-    public var onStats: ((PerformanceSnapshot) -> Void)?
+    var onStats: ((PerformanceSnapshot) -> Void)?
     /// 收到 .end 且所有 item 的入场动画完成后，每轮播放回调一次。
-    public var onAnimationComplete: (() -> Void)?
+    var onAnimationComplete: (() -> Void)?
     /// 每行首个 item 渲染前回调截至该行的累计高度，相同高度不重复回调。
-    public var onRenderedContentHeight: ((CGFloat) -> Void)?
-    public var onError: ((String) -> Void)?
-    public private(set) var initializationError: String?
+    var onRenderedContentHeight: ((CGFloat) -> Void)?
+    var onError: ((String) -> Void)?
+    private(set) var initializationError: String?
+
+    /// 是否渲染新增内容，默认为 true。false 时只缓存 item，切回 true 后按顺序接续渲染。
+    /// 已开始的动画继续播放；reset() 保留此开关。需在主线程修改。
+    var isRenderingEnabled = true {
+        didSet {
+            guard isRenderingEnabled, !oldValue else { return }
+            layoutItemsIfNeeded()
+        }
+    }
 
     /// 整段设置会重置内容并从头播放；流式追加请用 `append(items:)`。
-    public var items: [MetalAnimationItem] {
+    var items: [MetalAnimationItem] {
         get { storedItems }
         set {
             storedItems = newValue
             invalidateContentLayout()
         }
     }
-    public override var backgroundColor: UIColor? {
+    override var backgroundColor: UIColor? {
         didSet { metalViews.forEach { $0.backgroundColor = backgroundColor } }
     }
     /// 排版与动画配置；修改配置或其中的属性后重新排版并从头播放。
-    public var configuration: AnimationConfig {
+    var configuration: AnimationConfig {
         didSet { invalidateContentLayout() }
     }
 
-    public init(
+    init(
         frame frameRect: CGRect,
         contentHeight: CGFloat,
         configuration: AnimationConfig = .init()
@@ -158,30 +180,33 @@ public final class MetalAnimationView: UIView {
         appendMetalView()
     }
 
-    public required init(coder: NSCoder) {
+    required init(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
     /// 流式追加 item（文本拆分由外部完成）。已显示的内容不重播，新 item 接续当前动画
-    /// 时间轴；同一 runloop 内的多次追加合并为一次排版重建。需在主线程调用。
-    public func append(items newItems: [MetalAnimationItem]) {
-        guard !newItems.isEmpty else { return }
+    /// 时间轴；同一 runloop 内的多次追加合并为一次排版重建。isRenderingEnabled 为 false 时
+    /// 仅缓存，开启后统一渲染。淡出期间忽略追加。需在主线程调用。
+    func append(items newItems: [MetalAnimationItem]) {
+        guard fadeAnimator == nil, !newItems.isEmpty else { return }
         storedItems.append(contentsOf: newItems)
-        pendingLayout = .append
-        guard !appendLayoutScheduled else { return }
+        needsContentLayout = true
+        guard isRenderingEnabled, !appendLayoutScheduled else { return }
         appendLayoutScheduled = true
+        let expectedPlayback = playbackID
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.playbackID == expectedPlayback else { return }
             self.appendLayoutScheduled = false
             self.layoutItemsIfNeeded()
         }
     }
 
-    public func layoutItemsIfNeeded() {
-        guard let renderer, !items.isEmpty, bounds.width > 0, contentHeight > 0 else { return }
+    func layoutItemsIfNeeded() {
+        guard isRenderingEnabled, fadeAnimator == nil, let renderer, !items.isEmpty,
+              bounds.width > 0, contentHeight > 0 else { return }
         let contentScale = metalViews[0].contentScaleFactor
-        guard pendingLayout != nil || contentScale != lastContentScale else { return }
-        let preservingTimeline = pendingLayout == .append
+        guard needsContentLayout || contentScale != lastContentScale else { return }
+        let preservingTimeline = needsContentLayout && canPreserveTimeline
 
         do {
             let contentSegments = try renderer.layout(
@@ -194,14 +219,86 @@ public final class MetalAnimationView: UIView {
             )
             updateMetalViews(with: contentSegments, preservingTimeline: preservingTimeline)
             lastContentScale = contentScale
-            pendingLayout = nil
+            needsContentLayout = false
+            canPreserveTimeline = true
         } catch {
             onError?(error.localizedDescription)
         }
     }
 
-    public func replay() {
+    func replay() {
         invalidateContentLayout()
+    }
+
+    /// 冻结已渲染的内容（含原生 view 的入场进度）并整体淡出，再清空本轮内容和时间轴，在主线程回调。
+    /// 保留 configuration 和对外事件回调；新一轮内容可在 completion 中直接 append。
+    /// 淡出期间忽略 append，排队中的内容不再排版或入场；重复调用共用一次淡出，依次执行 completion。
+    /// reset、replay 或整段替换内容会取消淡出及其回调。需在主线程调用。
+    func fadeOutAndReset(duration: TimeInterval = 0.22, completion: @escaping () -> Void) {
+        fadeCompletions.append(completion)
+        guard fadeAnimator == nil else { return }
+
+        let expectedPlayback = playbackID
+        let finish = { [weak self] in
+            guard let self, self.playbackID == expectedPlayback else { return }
+            let completions = self.fadeCompletions
+            self.reset()
+            let resetPlayback = self.playbackID
+            for completion in completions {
+                guard self.playbackID == resetPlayback else { return }
+                completion()
+            }
+        }
+        let duration = duration.isFinite ? max(0, duration) : 0.22
+        guard !storedItems.isEmpty, window != nil, !isHidden, alpha > 0.01,
+              duration > 0, UIView.areAnimationsEnabled else {
+            finish()
+            return
+        }
+
+        let animator = UIViewPropertyAnimator(duration: duration, curve: .easeOut) { [weak self] in
+            self?.alpha = 0
+        }
+        animator.addCompletion { position in
+            guard position == .end else { return }
+            finish()
+        }
+        fadeAnimator = animator
+        renderer?.isRenderingSuspended = true
+        metalViews.forEach { $0.isPaused = true }
+        animator.startAnimation()
+    }
+
+    /// 清除上一轮流式内容和时间轴，下一次 append 从头播放。
+    func reset() {
+        playbackID = UUID()
+        cancelFadeOut()
+        storedItems = []
+        needsContentLayout = true
+        canPreserveTimeline = false
+        appendLayoutScheduled = false
+        lastContentScale = 0
+        lastReportedContentHeight = nil
+        completedSegmentIndexes.removeAll()
+        didReportAnimationComplete = false
+        clipsToBounds = false
+        renderer?.reset()
+        metalViews.forEach {
+            $0.isPaused = true
+            $0.clearContent()
+            $0.removeFromSuperview()
+        }
+        metalViews.removeAll()
+        appendMetalView().isPaused = true
+    }
+
+    private func cancelFadeOut() {
+        let animator = fadeAnimator
+        fadeAnimator = nil
+        fadeCompletions.removeAll()
+        if animator?.state == .active { animator?.stopAnimation(true) }
+        renderer?.isRenderingSuspended = false
+        alpha = 1
     }
 
     private func configureRenderer() {
@@ -218,11 +315,13 @@ public final class MetalAnimationView: UIView {
             }
             guard self.completedSegmentIndexes.count == self.metalViews.count else { return }
             self.metalViews.forEach { $0.isPaused = true }
-            guard self.pendingLayout == nil, !self.didReportAnimationComplete else { return }
+            guard !self.needsContentLayout, !self.didReportAnimationComplete else { return }
             self.didReportAnimationComplete = true
+            let expectedPlayback = self.playbackID
             self.onAnimationComplete?()
             
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, self.playbackID == expectedPlayback, self.fadeAnimator == nil else { return }
                 self.clipsToBounds = true
             }
         }
@@ -275,12 +374,18 @@ public final class MetalAnimationView: UIView {
                 preservingTimeline: preservingTimeline
             )
             metalView.isPaused = false
-            y += segment.visibleHeight + configuration.lineSpacing
+            y += segment.visibleHeight + configuration.resolvedLineSpacing
         }
     }
 
     private func invalidateContentLayout() {
-        pendingLayout = .rebuild
+        if fadeAnimator != nil {
+            playbackID = UUID()
+            appendLayoutScheduled = false
+            cancelFadeOut()
+        }
+        needsContentLayout = true
+        canPreserveTimeline = false
         layoutItemsIfNeeded()
     }
 }
@@ -312,11 +417,11 @@ private final class MetalContentView: MTKView, MTKViewDelegate {
         delegate = self
     }
 
-    public required init(coder: NSCoder) {
+    required init(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    public override var backgroundColor: UIColor? {
+    override var backgroundColor: UIColor? {
         didSet {
             guard let backgroundColor else {
                 clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
@@ -344,6 +449,20 @@ private final class MetalContentView: MTKView, MTKViewDelegate {
         // 这一分段的所有帧按事务呈现，避免异步帧抢在交接帧之前显示。
         presentsWithTransaction = !layouts.isEmpty
         layoutStandaloneViews(preservingTimeline: preservingTimeline)
+    }
+
+    func clearContent() {
+        for layout in standaloneViewLayouts {
+            let identifier = ObjectIdentifier(layout.view)
+            if let container = standaloneContainers[identifier], layout.view.superview === container {
+                layout.view.removeFromSuperview()
+            }
+        }
+        standaloneViewLayouts.removeAll()
+        completedViews.removeAll()
+        standaloneContainers.values.forEach { $0.removeFromSuperview() }
+        standaloneContainers.removeAll()
+        presentsWithTransaction = false
     }
 
     private func layoutStandaloneViews(preservingTimeline: Bool) {
@@ -415,14 +534,14 @@ private final class MetalContentView: MTKView, MTKViewDelegate {
         return completions
     }
 
-    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
         onNeedsLayout?()
         if isPaused {
             draw(in: view)
         }
     }
 
-    public func draw(in view: MTKView) {
+    func draw(in view: MTKView) {
         renderer?.draw(in: view, segmentIndex: segmentIndex, updateViews: updateViews)
     }
 }
