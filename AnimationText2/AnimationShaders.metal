@@ -11,7 +11,7 @@ struct AnimationInstance {
     float delay;
     float endTime;
     float hidesAfterAnimation;
-    int inlineSegmentIndex;
+    int viewSegmentIndex;
 };
 
 struct AnimationUniforms {
@@ -23,7 +23,7 @@ struct AnimationUniforms {
     float renderOffsetY;
     float2 viewportSize;
     float2 atlasTexelSize;
-    float visibleHeightInPixels;
+    float2 visibleYRangeInPixels;
     int segmentIndex;
 };
 
@@ -34,7 +34,7 @@ struct VertexOut {
     float2 uvMax;
     float opacity;
     float blurRadiusInPixels;
-    float maxY [[flat]];
+    float2 visibleYRange [[flat]];
 };
 
 VertexOut animatedInstanceVertex(
@@ -61,12 +61,12 @@ VertexOut animatedInstanceVertex(
         const float2 blurUV = instance.blurUVOrigin + uvCorner * instance.blurUVSize;
         out.position = float4(blurUV.x * 2.0 - 1.0, 1.0 - blurUV.y * 2.0, 0, 1);
     } else {
-        const bool isInline = instance.inlineSegmentIndex >= 0;
-        if (isInline && instance.inlineSegmentIndex != uniforms.segmentIndex) {
+        const bool isViewSnapshot = instance.viewSegmentIndex >= 0;
+        if (isViewSnapshot && instance.viewSegmentIndex != uniforms.segmentIndex) {
             return out;
         }
-        // 行内快照可绘制到本段为阴影预留的范围，其余内容仍按原分段边界裁切。
-        out.maxY = isInline ? INFINITY : uniforms.visibleHeightInPixels;
+        // View 快照由所属段完整绘制，文字和行背景仍按分段边界裁切。
+        out.visibleYRange = isViewSnapshot ? float2(-INFINITY, INFINITY) : uniforms.visibleYRangeInPixels;
         out.uv = instance.blurUVOrigin + uvCorner * instance.blurUVSize;
         out.uvMin = instance.blurUVOrigin;
         out.uvMax = instance.blurUVOrigin + instance.blurUVSize;
@@ -188,7 +188,7 @@ fragment float4 animationVerticalFragment(
     VertexOut in [[stage_in]],
     texture2d<float> horizontalAtlas [[texture(0)]]
 ) {
-    if (in.position.y >= in.maxY) {
+    if (in.position.y < in.visibleYRange.x || in.position.y >= in.visibleYRange.y) {
         discard_fragment();
     }
     constexpr sampler blurSampler(filter::linear, address::clamp_to_edge);

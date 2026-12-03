@@ -13,14 +13,17 @@ final class ViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = UIColor(red: 0.8, green: 0.8, blue: 0.8, alpha: 1)
         
+        var config = AnimationConfig()
+        config.showsRandomLineColors = true
         let metalView = MetalAnimationView(
             frame: CGRect(x: 20, y: 100, width: view.bounds.width - 40, height: 0),
-            contentHeight: 200)
+            contentHeight: 200, configuration: config)
         metalView.backgroundColor = .clear
 //        metalView.layer.borderWidth = 1
 //        metalView.layer.borderColor = UIColor.green.cgColor
         view.addSubview(metalView)
 
+        
         metalView.onRenderedContentHeight = {
             print("-----", $0)
         }
@@ -195,7 +198,7 @@ final class ViewController: UIViewController {
 }
 
 private enum DemoText {
-    /// 第一批是行内 View 前缀；正文在外部拆分后按 token 边界随机分成小批次，模拟 SSE 分片推送。
+    /// 第一批包含行内和独立 View，第二批是逐字列出的正文。
     static func streamingBatches(
         inlineViews: [UIView],
         inlineSpinner: UIView,
@@ -219,51 +222,69 @@ private enum DemoText {
                     standaloneIndicator.startAnimating()
                 }
             }),
-            .text("单"),
-            .text("词"),
-            .inlineView(inlineSpinner, completion: {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                    inlineIndicator.startAnimating()
-                }
-            }),
-            .inlineView(inlineViews[2]),
-            .text("夹在"),
-            .text(" Chinese "),
-            .text("和"),
-            .text(" UIKit "),
-            .text("中间"),
-            .text("\n"),
-
-            .text("静"),
-            .text("态"),
-            .inlineView(inlineViews[3]),
-            .text("也能"),
-            .text("和"),
-            .text(" Text "),
-            .text("一起"),
-            .text("出现"),
-            .text("\n")
+//            .text("单"),
+//            .text("词"),
+//            .inlineView(inlineSpinner, completion: {
+//                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+//                    inlineIndicator.startAnimating()
+//                }
+//            }),
+//            .inlineView(inlineViews[2]),
+//            .text("夹在"),
+//            .text(" Chinese "),
+//            .text("和"),
+//            .text(" UIKit "),
+//            .text("中间"),
+//            .text("\n"),
+//
+//            .text("静"),
+//            .text("态"),
+//            .inlineView(inlineViews[3]),
+//            .text("也能"),
+//            .text("和"),
+//            .text(" Text "),
+//            .text("一起"),
+//            .text("出现"),
+//            .text("\n")
         ]
 
-        let content = """
-        外部按汉字或单词拆   分文本，内部保持整 段排版，再依次播放入场动画。
-
-        文字、单词和行内视图共用同一时间轴的入场动画。
-        Streaming tokens arrive over SSE, and each word animates as it lands.
-
-        每个 contentView 在自身动画全部播完后各触发一次完成回调。
-        Extra batches keep appending to the timeline without replaying earlier items.
-        完成后该 contentView 会独立暂停，不再占用每帧的绘制开销。
-        """
-        let bodyItems = MetalAnimationItem.tokenize(content)
-        var batches = [prefix]
-        var index = 0
-        while index < bodyItems.count {
-            let count = Int.random(in: 1...3)
-            batches.append(Array(bodyItems[index..<min(index + count, bodyItems.count)]))
-            index += count
-        }
-        batches[batches.count - 1].append(.end)
-        return batches
+        let bodyItems: [MetalAnimationItem] = [
+            .text("外"),
+            .text("部"),
+            .text("按"),
+            .text("汉"),
+            .text("字"),
+            .text("或"),
+            .text("单"),
+            .text("词"),
+            .text("拆"),
+            .text("   "),
+            .text("分"),
+            .text("文"),
+            .text("本"),
+            .text("，"),
+            .text("内"),
+            .text("部"),
+            .text("保"),
+            .text("持"),
+            .text("整"),
+            .text(" "),
+            .text("段"),
+            .text("排"),
+            .text("版"),
+            .text("，"),
+            .text("再"),
+            .text("依"),
+            .text("次"),
+            .text("播"),
+            .text("放"),
+            .text("入"),
+            .text("场"),
+            .text("动"),
+            .text("画"),
+            .text("。"),
+            
+        ]
+        return [prefix, [.end]]
     }
 }

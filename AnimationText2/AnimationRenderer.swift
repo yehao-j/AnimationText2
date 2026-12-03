@@ -12,7 +12,7 @@ struct AnimationUniforms {
     var renderOffsetY: Float
     var viewportSize: SIMD2<Float>
     var atlasTexelSize: SIMD2<Float>
-    var visibleHeightInPixels: Float
+    var visibleYRangeInPixels: SIMD2<Float>
     var segmentIndex: Int32
 }
 
@@ -217,9 +217,10 @@ final class AnimationRenderer: NSObject {
 
         let contentSegment = atlas.contentSegments[segmentIndex]
         let scaleY = view.drawableSize.height / view.bounds.height
-        let visibleHeightInPixels = min(
+        let topInPixels = max(0, ceil(contentSegment.snapshotOverflow.top * scaleY))
+        let bottomInPixels = min(
             view.drawableSize.height,
-            max(0, ceil(contentSegment.visibleHeight * scaleY))
+            max(topInPixels, ceil((contentSegment.snapshotOverflow.top + contentSegment.visibleHeight) * scaleY))
         )
         var uniforms = AnimationUniforms(
             time: elapsed,
@@ -227,13 +228,13 @@ final class AnimationRenderer: NSObject {
             travelDistance: configuration.travelDistance,
             maxBlurInPixels: atlas.maxBlur * atlas.pixelsPerPoint,
             renderOffsetX: Float(horizontalRenderPadding),
-            renderOffsetY: Float(contentSegment.renderOffsetY + contentSegment.snapshotBottomPadding),
+            renderOffsetY: Float(contentSegment.renderOffsetY + contentSegment.snapshotOverflow.bottom),
             viewportSize: SIMD2(Float(view.bounds.width), Float(view.bounds.height)),
             atlasTexelSize: SIMD2(
                 1 / Float(atlas.texture.width),
                 1 / Float(atlas.texture.height)
             ),
-            visibleHeightInPixels: Float(visibleHeightInPixels),
+            visibleYRangeInPixels: SIMD2(Float(topInPixels), Float(bottomInPixels)),
             segmentIndex: Int32(segmentIndex)
         )
 
@@ -264,9 +265,9 @@ final class AnimationRenderer: NSObject {
             return false
         }
         verticalEncoder.setRenderPipelineState(verticalPipelineState)
-        if contentSegment.snapshotBottomPadding == 0 {
+        if !contentSegment.standaloneViewLayouts.contains(where: \.usesBlur) {
             verticalEncoder.setScissorRect(MTLScissorRect(
-                x: 0, y: 0, width: Int(view.drawableSize.width), height: Int(visibleHeightInPixels)
+                x: 0, y: 0, width: Int(view.drawableSize.width), height: Int(bottomInPixels)
             ))
         }
         verticalEncoder.setVertexBuffer(instanceBuffer, offset: 0, index: 0)

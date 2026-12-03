@@ -9,7 +9,8 @@ enum MetalStandaloneViewAlignment {
 
 enum MetalAnimationItem {
     case text(String)
-    /// 作为行内元素紧跟前一个元素排版，直接读取 view.bounds.size，并在当前行内垂直居中；
+    /// 作为行内元素紧跟前一个元素排版，按 view.bounds.size 与同一行文字垂直居中。
+    /// 没有可见字形时按行高居中，阴影只扩展绘制范围。
     /// spacing 为 view 两侧各留出的间距。view 是首个 item 时不加左侧间距；右侧间距用行尾空格
     /// 实现，view 排到行尾时间距悬挂不显示，也不会把 view 挤到下一行。
     /// usesBlur 默认开启，用 Metal 快照播放模糊入场，结束后显示原始 view。
@@ -107,6 +108,7 @@ final class MetalAnimationView: UIView {
     private let contentViewport = UIView()
     private let contentHeight: CGFloat
     private var horizontalRenderPadding: CGFloat = 0
+    private var topRenderPadding: CGFloat = 0
     private var bottomRenderPadding: CGFloat = 0
     private var device: MTLDevice?
     private var renderer: AnimationRenderer?
@@ -149,9 +151,6 @@ final class MetalAnimationView: UIView {
             storedItems = newValue
             invalidateContentLayout()
         }
-    }
-    override var backgroundColor: UIColor? {
-        didSet { metalViews.forEach { $0.backgroundColor = backgroundColor } }
     }
     /// 排版与动画配置；修改配置或其中的属性后重新排版并从头播放。
     var configuration: AnimationConfig {
@@ -198,7 +197,8 @@ final class MetalAnimationView: UIView {
     private func updateContentViewport() {
         // 扩展裁切范围，同时让子视图继续使用原来的排版坐标。
         var viewport = bounds.insetBy(dx: -horizontalRenderPadding, dy: 0)
-        viewport.size.height += bottomRenderPadding
+        viewport.origin.y -= topRenderPadding
+        viewport.size.height += topRenderPadding + bottomRenderPadding
         contentViewport.bounds = viewport
         contentViewport.center = CGPoint(x: viewport.midX, y: viewport.midY)
     }
@@ -243,7 +243,8 @@ final class MetalAnimationView: UIView {
             restoreClippingWorkItem = nil
             contentViewport.clipsToBounds = false
             horizontalRenderPadding = renderer.horizontalRenderPadding
-            bottomRenderPadding = contentSegments.map(\.nativeBottomPadding).max() ?? 0
+            topRenderPadding = contentSegments.map(\.nativeOverflow.top).max() ?? 0
+            bottomRenderPadding = contentSegments.map(\.nativeOverflow.bottom).max() ?? 0
             updateContentViewport()
             updateMetalViews(with: contentSegments, preservingTimeline: preservingTimeline)
         } catch {
@@ -310,6 +311,7 @@ final class MetalAnimationView: UIView {
         didReportAnimationComplete = false
         contentViewport.clipsToBounds = false
         horizontalRenderPadding = 0
+        topRenderPadding = 0
         bottomRenderPadding = 0
         updateContentViewport()
         renderer?.reset()
@@ -374,8 +376,6 @@ final class MetalAnimationView: UIView {
             renderer: renderer,
             segmentIndex: index
         )
-        
-        metalView.backgroundColor = backgroundColor
         metalView.onNeedsLayout = { [weak self] in
             self?.layoutItemsIfNeeded()
         }
@@ -400,6 +400,8 @@ final class MetalAnimationView: UIView {
         for (index, segment) in contentSegments.enumerated() {
             let metalView = metalViews[index]
             metalView.frame = CGRect(x: 0, y: y, width: bounds.width, height: contentHeight)
+            // 让前一段溢出的动画出现在后一段上方，同时保留子视图的触摸顺序。
+            metalView.layer.zPosition = CGFloat(contentSegments.count - index)
             metalView.applyStandaloneViewLayouts(
                 segment.standaloneViewLayouts,
                 preservingTimeline: preservingTimeline
@@ -419,6 +421,145 @@ final class MetalAnimationView: UIView {
         needsContentLayout = true
         canPreserveTimeline = false
         layoutItemsIfNeeded()
+    }
+}
+
+private enum MetalInlineViewShadow {
+    private static let color = UIColor.red.cgColor
+    private static let opacity: Float = 0.65
+    private static let radius: CGFloat = 5
+    private static let offset = CGSize(width: -10, height: 10)
+
+    static func apply(to layer: CALayer) {
+        layer.shadowColor = color
+        layer.shadowOpacity = opacity
+        layer.shadowRadius = radius
+        layer.shadowOffset = offset
+        layer.shadowPath = nil
+    }
+
+    static func visualBounds(of rect: CGRect) -> CGRect {
+        let shadow = rect.insetBy(dx: -radius * 3, dy: -radius * 3)
+            .offsetBy(dx: offset.width, dy: offset.height)
+        return rect.union(shadow)
+    }
+}
+
+final class MetalInlineViewContainer: UIView {
+    private let shadowView = UIView()
+    private var cachedSnapshot: (bounds: CGRect, image: UIImage)?
+
+    init() {
+        super.init(frame: .zero)
+        addSubview(shadowView)
+    }
+
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    static func containing(_ view: UIView) -> MetalInlineViewContainer? {
+        view.superview?.superview as? MetalInlineViewContainer
+    }
+
+    func overflow(for view: UIView) -> UIEdgeInsets {
+        view.layoutIfNeeded()
+        let content = visualBounds(of: view.layer)
+        let rect = content.offsetBy(dx: -view.bounds.minX, dy: -view.bounds.minY)
+        let overflow = (view as? MetalAnimationHorizontalOverflowProviding)?.horizontalAnimationOverflow ?? 0
+        let visualRect = hasShadow(view.layer) ? rect : MetalInlineViewShadow.visualBounds(of: rect)
+        return UIEdgeInsets(
+            top: max(0, ceil(-visualRect.minY)),
+            left: max(0, overflow, ceil(-visualRect.minX)),
+            bottom: max(0, ceil(visualRect.maxY - view.bounds.height)),
+            right: max(0, overflow, ceil(visualRect.maxX - view.bounds.width))
+        )
+    }
+
+    func place(_ layout: StandaloneViewLayout) {
+        configure(layout)
+        center = CGPoint(x: layout.frame.minX + bounds.midX, y: layout.frame.minY + bounds.midY)
+    }
+
+    private func configure(_ layout: StandaloneViewLayout) {
+        let size = layout.frame.size
+        bounds = layout.snapshotBounds
+        shadowView.frame = CGRect(origin: .zero, size: size)
+        if layout.view.superview !== shadowView {
+            shadowView.addSubview(layout.view)
+        }
+        layout.view.center = CGPoint(x: shadowView.bounds.midX, y: shadowView.bounds.midY)
+        updateShadow(for: layout.view)
+        layout.view.setNeedsLayout()
+        layout.view.layoutIfNeeded()
+    }
+
+    func snapshot(for layout: StandaloneViewLayout, scale: CGFloat, reusingSnapshot: Bool) -> UIImage {
+        let snapshotBounds = layout.snapshotBounds
+        if reusingSnapshot, let cachedSnapshot, cachedSnapshot.bounds == snapshotBounds, cachedSnapshot.image.scale == scale {
+            return cachedSnapshot.image
+        }
+        let originalCenter = center
+        let originalTransform = transform
+        let originalAlpha = alpha
+        let wasHidden = isHidden
+        configure(layout)
+        transform = .identity
+        alpha = 1
+        if wasHidden, let superview, let window {
+            center.x = window.convert(window.bounds, to: superview).minX - bounds.width / 2 - 1
+        }
+        isHidden = false
+        defer {
+            isHidden = wasHidden
+            alpha = originalAlpha
+            transform = originalTransform
+            center = originalCenter
+        }
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        format.preferredRange = .standard
+        let rect = CGRect(origin: .zero, size: bounds.size)
+        let image = UIGraphicsImageRenderer(size: rect.size, format: format).image { context in
+            // 截取留有外边距的真实父容器，使系统把子视图和阴影一起合成到图像。
+            if !drawHierarchy(in: rect, afterScreenUpdates: true) {
+                context.cgContext.translateBy(x: -bounds.minX, y: -bounds.minY)
+                layer.render(in: context.cgContext)
+            }
+        }
+        cachedSnapshot = (snapshotBounds, image)
+        return image
+    }
+
+    private func updateShadow(for view: UIView) {
+        if hasShadow(view.layer) {
+            shadowView.layer.shadowOpacity = 0
+        } else {
+            MetalInlineViewShadow.apply(to: shadowView.layer)
+        }
+    }
+
+    private func visualBounds(of layer: CALayer) -> CGRect {
+        guard !layer.masksToBounds else { return layer.bounds }
+        let bounds = (layer.sublayers ?? []).reduce(into: layer.bounds) { bounds, child in
+            guard !child.isHidden, child.opacity > 0 else { return }
+            bounds = bounds.union(layer.convert(visualBounds(of: child), from: child))
+        }
+        return shadowBounds(bounds, on: layer)
+    }
+
+    private func shadowBounds(_ bounds: CGRect, on layer: CALayer) -> CGRect {
+        guard hasShadow(layer) else { return bounds }
+        let radius = layer.shadowRadius * 3
+        let shadow = (layer.shadowPath?.boundingBoxOfPath ?? bounds)
+            .insetBy(dx: -radius, dy: -radius)
+            .offsetBy(dx: layer.shadowOffset.width, dy: layer.shadowOffset.height)
+        return bounds.union(shadow)
+    }
+
+    private func hasShadow(_ layer: CALayer) -> Bool {
+        layer.shadowOpacity > 0 && (layer.shadowColor?.alpha ?? 0) > 0
     }
 }
 
@@ -472,8 +613,10 @@ private final class MetalContentView: UIView, MTKViewDelegate {
     func updateRenderFrame(horizontalPadding: CGFloat, segment: AnimationContentSegment) {
         var renderBounds = bounds.insetBy(dx: -horizontalPadding, dy: 0)
         var nativeBounds = renderBounds
-        nativeBounds.size.height += segment.nativeBottomPadding
-        renderBounds.size.height += segment.snapshotBottomPadding
+        nativeBounds.origin.y -= segment.nativeOverflow.top
+        nativeBounds.size.height += segment.nativeOverflow.top + segment.nativeOverflow.bottom
+        renderBounds.origin.y -= segment.snapshotOverflow.top
+        renderBounds.size.height += segment.snapshotOverflow.top + segment.snapshotOverflow.bottom
         standaloneContentView.bounds = nativeBounds
         standaloneContentView.center = CGPoint(x: nativeBounds.midX, y: nativeBounds.midY)
         renderView.frame = renderBounds
@@ -492,13 +635,14 @@ private final class MetalContentView: UIView, MTKViewDelegate {
     func clearContent() {
         for layout in standaloneViewLayouts {
             let identifier = ObjectIdentifier(layout.view)
-            if let container = standaloneContainers[identifier], layout.view.superview === container {
+            if let container = standaloneContainers[identifier], container.superview === standaloneContentView,
+               layout.view.isDescendant(of: container) {
                 layout.view.removeFromSuperview()
             }
         }
         standaloneViewLayouts.removeAll()
         completedViews.removeAll()
-        standaloneContainers.values.forEach { $0.removeFromSuperview() }
+        standaloneContentView.subviews.forEach { $0.removeFromSuperview() }
         standaloneContainers.removeAll()
         renderView.presentsWithTransaction = false
     }
@@ -507,34 +651,40 @@ private final class MetalContentView: UIView, MTKViewDelegate {
         let validIdentifiers = Set(standaloneViewLayouts.map { ObjectIdentifier($0.view) })
         let staleIdentifiers = standaloneContainers.keys.filter { !validIdentifiers.contains($0) }
         for identifier in staleIdentifiers {
-            standaloneContainers[identifier]?.removeFromSuperview()
+            if let container = standaloneContainers[identifier], container.superview === standaloneContentView {
+                container.removeFromSuperview()
+            }
             standaloneContainers.removeValue(forKey: identifier)
         }
 
         var newIdentifiers = Set<ObjectIdentifier>()
         for layout in standaloneViewLayouts {
             let identifier = ObjectIdentifier(layout.view)
+            let existingContainer = standaloneContainers[identifier]
             let container: UIView
-            if let existingContainer = standaloneContainers[identifier] {
-                container = existingContainer
+            if let inlineContainer = layout.inlineContainer {
+                inlineContainer.place(layout)
+                container = inlineContainer
             } else {
-                container = UIView()
+                container = existingContainer.flatMap { $0 is MetalInlineViewContainer ? nil : $0 } ?? UIView()
+                container.bounds.size = layout.frame.size
+                container.center = CGPoint(x: layout.frame.midX, y: layout.frame.midY)
+                if layout.view.superview !== container {
+                    container.addSubview(layout.view)
+                }
+                layout.view.center = CGPoint(x: container.bounds.midX, y: container.bounds.midY)
+                layout.view.setNeedsLayout()
+                layout.view.layoutIfNeeded()
+            }
+            if container !== existingContainer, existingContainer?.superview === standaloneContentView {
+                existingContainer?.removeFromSuperview()
+            }
+            if container.superview !== standaloneContentView {
                 container.isHidden = true
-                container.addSubview(layout.view)
                 standaloneContentView.addSubview(container)
-                standaloneContainers[identifier] = container
                 newIdentifiers.insert(identifier)
             }
-            container.bounds.size = layout.frame.size
-            container.center = CGPoint(x: layout.frame.midX, y: layout.frame.midY)
-            if layout.showsInlineShadow {
-                MetalInlineViewShadow.apply(to: container.layer)
-            } else {
-                container.layer.shadowOpacity = 0
-            }
-            layout.view.center = CGPoint(x: container.bounds.midX, y: container.bounds.midY)
-            layout.view.setNeedsLayout()
-            layout.view.layoutIfNeeded()
+            standaloneContainers[identifier] = container
         }
         if preservingTimeline {
             completedViews.formIntersection(validIdentifiers)

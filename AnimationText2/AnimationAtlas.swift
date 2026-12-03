@@ -7,39 +7,6 @@ protocol MetalAnimationHorizontalOverflowProviding {
     var horizontalAnimationOverflow: CGFloat { get }
 }
 
-enum MetalInlineViewShadow {
-    private static let color = UIColor.red.cgColor
-    private static let opacity: Float = 0.65
-    private static let radius: CGFloat = 5
-    private static let offset = CGSize(width: 0, height: 6)
-
-    static let horizontalOverflow = radius * 3
-    static let topOverflow = horizontalOverflow - offset.height
-    static let bottomOverflow = horizontalOverflow + offset.height
-
-    static func apply(to layer: CALayer) {
-        layer.shadowColor = color
-        layer.shadowOpacity = opacity
-        layer.shadowRadius = radius
-        layer.shadowOffset = offset
-        layer.shadowPath = nil
-    }
-
-    static func render(_ image: UIImage, in context: CGContext, at origin: CGPoint) {
-        let layer = CALayer()
-        layer.bounds.size = image.size
-        layer.contents = image.cgImage
-        layer.contentsScale = image.scale
-        apply(to: layer)
-        // 离屏图集的 base space 使用像素，Y 轴方向与 UIKit 相反。
-        layer.shadowRadius *= image.scale
-        layer.shadowOffset = CGSize(width: offset.width * image.scale, height: -offset.height * image.scale)
-        context.translateBy(x: origin.x, y: origin.y)
-        context.scaleBy(x: 1, y: -1)
-        layer.render(in: context)
-    }
-}
-
 struct AnimationInstance {
     var origin: SIMD2<Float>
     let size: SIMD2<Float>
@@ -50,18 +17,30 @@ struct AnimationInstance {
     let delay: Float
     let endTime: Float
     let hidesAfterAnimation: Float
-    let inlineSegmentIndex: Int32
+    let viewSegmentIndex: Int32
 }
 
 struct StandaloneViewLayout {
     let view: UIView
     var frame: CGRect
-    let horizontalOverflow: CGFloat
-    let showsInlineShadow: Bool
+    let overflow: UIEdgeInsets
+    let inlineContainer: MetalInlineViewContainer?
+    let inlineLineCenterY: CGFloat?
     let usesBlur: Bool
     let startTime: Float
     let endTime: Float
     let completion: (() -> Void)?
+
+    var segmentAnchorY: CGFloat { inlineLineCenterY ?? frame.midY }
+
+    var snapshotBounds: CGRect {
+        CGRect(
+            x: -overflow.left,
+            y: -overflow.top,
+            width: frame.width + overflow.left + overflow.right,
+            height: frame.height + overflow.top + overflow.bottom
+        )
+    }
 }
 
 struct AnimationItemHeight {
@@ -75,8 +54,8 @@ struct AnimationContentSegment {
     let displayOffsetY: CGFloat
     let visibleHeight: CGFloat
     let standaloneViewLayouts: [StandaloneViewLayout]
-    let nativeBottomPadding: CGFloat
-    let snapshotBottomPadding: CGFloat
+    let nativeOverflow: UIEdgeInsets
+    let snapshotOverflow: UIEdgeInsets
 }
 
 struct AnimationAtlas {
@@ -185,7 +164,7 @@ enum AnimationAtlasBuilder {
         let participatesInTimeline: Bool
         /// true 表示动画结束后丢弃 Metal 快照、由真实 view 接管显示；false 则快照保持最终帧。
         let hidesAfterAnimation: Bool
-        let inlineViewCenterY: CGFloat?
+        let viewSegmentAnchorY: CGFloat?
     }
 
     static func build(
@@ -208,6 +187,7 @@ enum AnimationAtlasBuilder {
         let itemDuration = configuration.resolvedDuration
         let stagger = configuration.stagger
         let scale = max(1, contentScale)
+        let paddingInPixels = Int(ceil(CGFloat(maxBlur) * scale)) + 2
         // sequence 是动画实例的生成序号（空白文本不产生实例、不占序号）。旧实例沿用
         // existingDelays，新实例从 max(队尾 delay + stagger, 当前已播时间) 起依次错开；
         // 整段重置即 existingDelays = []、elapsed = 0 的特例。
@@ -272,28 +252,36 @@ enum AnimationAtlasBuilder {
                 guard let frame = textLayout.inlineFrames[itemIndex] ?? textLayout.standaloneFrames[itemIndex] else {
                     continue
                 }
-                let showsInlineShadow = textLayout.inlineFrames[itemIndex] != nil
-                let viewOverflow = (view as? MetalAnimationHorizontalOverflowProviding)?.horizontalAnimationOverflow ?? 0
-                let overflow = max(viewOverflow, showsInlineShadow ? MetalInlineViewShadow.horizontalOverflow : 0)
-                standaloneViewLayouts.append(StandaloneViewLayout(
+                let inlineContainer: MetalInlineViewContainer?
+                let overflow: UIEdgeInsets
+                if textLayout.inlineFrames[itemIndex] != nil {
+                    let container = MetalInlineViewContainer.containing(view) ?? MetalInlineViewContainer()
+                    inlineContainer = container
+                    overflow = container.overflow(for: view)
+                } else {
+                    inlineContainer = nil
+                    let horizontal = (view as? MetalAnimationHorizontalOverflowProviding)?.horizontalAnimationOverflow ?? 0
+                    overflow = UIEdgeInsets(top: 0, left: horizontal, bottom: 0, right: horizontal)
+                }
+                let layout = StandaloneViewLayout(
                     view: view,
                     frame: frame,
-                    horizontalOverflow: overflow,
-                    showsInlineShadow: showsInlineShadow,
+                    overflow: overflow,
+                    inlineContainer: inlineContainer,
+                    inlineLineCenterY: inlineContainer == nil ? nil : textLayout.itemHeights[itemIndex].map { $0 - lineHeight / 2 },
                     usesBlur: usesBlur,
                     startTime: itemDelay,
                     endTime: itemDelay + itemDuration,
                     completion: completion
-                ))
+                )
+                standaloneViewLayouts.append(layout)
                 if usesBlur {
                     descriptions.append(makeViewDescription(
-                        view: view,
+                        layout: layout,
                         itemIndex: itemIndex,
-                        frame: frame,
-                        horizontalOverflow: overflow,
-                        showsInlineShadow: showsInlineShadow,
                         viewportHeight: layoutViewportSize.height,
                         contentScale: scale,
+                        reusingSnapshot: itemHeights.count < existingDelays.count,
                         delay: itemDelay,
                         rasters: &rasters
                     ))
@@ -309,7 +297,10 @@ enum AnimationAtlasBuilder {
             standaloneViewLayouts: standaloneViewLayouts,
             layoutHeight: layoutHeight,
             segmentHeight: viewportSize.height,
-            lineSpacing: lineSpacing
+            lineSpacing: lineSpacing,
+            travelDistance: itemDuration > 0 ? CGFloat(configuration.travelDistance) : 0,
+            snapshotPadding: CGFloat(paddingInPixels) / scale,
+            contentScale: scale
         )
         var segmentAnimationEnds = [Float](repeating: 0, count: contentSegments.count)
         itemHeights = itemHeights.map { itemHeight in
@@ -337,7 +328,7 @@ enum AnimationAtlasBuilder {
                         hue: .random(in: 0...1),
                         saturation: 0.7,
                         brightness: 1,
-                        alpha: 0.5
+                        alpha: 0.1
                     )
                     lineColors[lineIndex] = color
                 }
@@ -356,7 +347,7 @@ enum AnimationAtlasBuilder {
                     delay: 0,
                     participatesInTimeline: false,
                     hidesAfterAnimation: false,
-                    inlineViewCenterY: nil
+                    viewSegmentAnchorY: nil
                 )
             }
             descriptions.insert(contentsOf: backgrounds, at: 0)
@@ -376,6 +367,7 @@ enum AnimationAtlasBuilder {
             itemDuration: itemDuration,
             viewportWidth: viewportSize.width,
             contentScale: scale,
+            paddingInPixels: paddingInPixels,
             device: device
         )
     }
@@ -437,7 +429,10 @@ enum AnimationAtlasBuilder {
         standaloneViewLayouts: [StandaloneViewLayout],
         layoutHeight: CGFloat,
         segmentHeight: CGFloat,
-        lineSpacing: CGFloat
+        lineSpacing: CGFloat,
+        travelDistance: CGFloat,
+        snapshotPadding: CGFloat,
+        contentScale: CGFloat
     ) -> [AnimationContentSegment] {
         let rowFrames = (textLayout.lineFrames + Array(textLayout.standaloneFrames.values)).sorted {
             $0.minY < $1.minY
@@ -460,26 +455,49 @@ enum AnimationAtlasBuilder {
         )
         for layout in standaloneViewLayouts {
             let segmentIndex = contentOffsets.lastIndex {
-                layout.frame.midY >= $0
+                layout.segmentAnchorY >= $0
             } ?? 0
             var localLayout = layout
             localLayout.frame.origin.y -= contentOffsets[segmentIndex]
             layoutsBySegment[segmentIndex].append(localLayout)
         }
 
+        let upwardTravel = max(0, -travelDistance)
+        let downwardTravel = max(0, travelDistance)
         return contentOffsets.enumerated().map { index, contentOffset in
             let visibleHeight = index + 1 < contentOffsets.count
                 ? contentOffsets[index + 1] - contentOffset
                 : segmentHeight
             let layouts = layoutsBySegment[index]
+            var nativeOverflow = UIEdgeInsets.zero
+            var snapshotOverflow = UIEdgeInsets.zero
+            for layout in layouts {
+                let viewTop = layout.frame.minY - layout.overflow.top
+                let viewBottom = layout.frame.maxY + layout.overflow.bottom
+                let nativeUpwardTravel = layout.usesBlur ? 0 : upwardTravel
+                let nativeDownwardTravel = layout.usesBlur ? 0 : downwardTravel
+                nativeOverflow.top = max(nativeOverflow.top, layout.overflow.top, nativeUpwardTravel - viewTop)
+                nativeOverflow.bottom = max(
+                    nativeOverflow.bottom, layout.overflow.bottom, viewBottom + nativeDownwardTravel - segmentHeight
+                )
+                if layout.usesBlur {
+                    // 和图集使用相同的像素取整及模糊留白，保证位移期间的整个快照都在画布内。
+                    let snapshotHeight = ceil(layout.snapshotBounds.height * contentScale) / contentScale
+                    snapshotOverflow.top = max(snapshotOverflow.top, snapshotPadding + upwardTravel - viewTop)
+                    snapshotOverflow.bottom = max(
+                        snapshotOverflow.bottom,
+                        viewTop + snapshotHeight + snapshotPadding + downwardTravel - segmentHeight
+                    )
+                }
+            }
             return AnimationContentSegment(
                 contentOffsetY: contentOffset,
                 renderOffsetY: contentOffset + segmentHeight - layoutHeight,
                 displayOffsetY: CGFloat(index) * lineSpacing,
                 visibleHeight: visibleHeight,
                 standaloneViewLayouts: layouts,
-                nativeBottomPadding: layouts.contains(where: \.showsInlineShadow) ? MetalInlineViewShadow.bottomOverflow : 0,
-                snapshotBottomPadding: layouts.contains { $0.showsInlineShadow && $0.usesBlur } ? MetalInlineViewShadow.bottomOverflow : 0
+                nativeOverflow: nativeOverflow,
+                snapshotOverflow: snapshotOverflow
             )
         }
     }
@@ -634,27 +652,24 @@ enum AnimationAtlasBuilder {
 
             for (lineIndex, line) in lines.enumerated() {
                 let lineTop = top - CGFloat(lineIndex) * (lineHeight + lineSpacing)
-                lineFrames.append(CGRect(
+                let lineFrame = CGRect(
                     x: frameRect.minX,
                     y: viewportHeight - lineTop,
                     width: frameRect.width,
                     height: lineHeight
-                ))
-                let itemHeight = lineFrames[lineIndex].maxY
+                )
+                lineFrames.append(lineFrame)
+                let itemHeight = lineFrame.maxY
+                let lineOrigin = lineOrigins[lineIndex]
+                var lineInlineItems: [(item: InlineItem, x: CGFloat)] = []
+                var lineGlyphBounds = CGRect.null
                 let runs = CTLineGetGlyphRuns(line) as! [CTRun]
                 for run in runs {
                     let runRange = CTRunGetStringRange(run)
                     if let inlineItem = inlineItems[runRange.location] {
                         var position = CGPoint.zero
                         CTRunGetPositions(run, CFRange(location: 0, length: 1), &position)
-                        let displayHeight = max(0, inlineItem.size.height)
-                        inlineFrames[inlineItem.itemIndex] = CGRect(
-                            x: frameRect.minX + lineOrigins[lineIndex].x + position.x,
-                            y: viewportHeight - lineTop + (lineHeight - displayHeight) / 2,
-                            width: inlineItem.size.width,
-                            height: displayHeight
-                        )
-                        itemHeights[inlineItem.itemIndex] = itemHeight
+                        lineInlineItems.append((inlineItem, frameRect.minX + lineOrigin.x + position.x))
                         continue
                     }
 
@@ -679,9 +694,10 @@ enum AnimationAtlasBuilder {
                         guard localBounds.width > 0, localBounds.height > 0 else { continue }
 
                         let baseline = CGPoint(
-                            x: frameRect.minX + lineOrigins[lineIndex].x + positions[index].x,
-                            y: frameRect.minY + lineOrigins[lineIndex].y + positions[index].y
+                            x: frameRect.minX + lineOrigin.x + positions[index].x,
+                            y: frameRect.minY + lineOrigin.y + positions[index].y
                         )
+                        lineGlyphBounds = lineGlyphBounds.union(localBounds.offsetBy(dx: baseline.x, dy: baseline.y))
                         glyphsByItem[textItem.itemIndex, default: []].append(PositionedGlyph(
                             glyph: glyph,
                             font: runFont,
@@ -693,6 +709,15 @@ enum AnimationAtlasBuilder {
                             itemHeight
                         )
                     }
+                }
+                // 先对齐 view 本体和文字字形，再在排版之后为阴影扩展绘制范围。
+                let centerY = lineGlyphBounds.isNull ? lineFrame.midY : viewportHeight - lineGlyphBounds.midY
+                for (item, x) in lineInlineItems {
+                    let height = max(0, item.size.height)
+                    inlineFrames[item.itemIndex] = CGRect(
+                        x: x, y: centerY - height / 2, width: item.size.width, height: height
+                    )
+                    itemHeights[item.itemIndex] = itemHeight
                 }
             }
         }
@@ -868,64 +893,52 @@ enum AnimationAtlasBuilder {
             delay: delay,
             participatesInTimeline: true,
             hidesAfterAnimation: false,
-            inlineViewCenterY: nil
+            viewSegmentAnchorY: nil
         )
     }
 
     private static func makeViewDescription(
-        view: UIView,
+        layout: StandaloneViewLayout,
         itemIndex: Int,
-        frame: CGRect,
-        horizontalOverflow: CGFloat,
-        showsInlineShadow: Bool,
         viewportHeight: CGFloat,
         contentScale: CGFloat,
+        reusingSnapshot: Bool,
         delay: Float,
         rasters: inout [RasterKey: Raster]
     ) -> Description {
+        let view = layout.view
+        let frame = layout.frame
         view.setNeedsLayout()
         view.layoutIfNeeded()
         let key = RasterKey.view(itemIndex)
-        let topOverflow = showsInlineShadow ? MetalInlineViewShadow.topOverflow : 0
-        let bottomOverflow = showsInlineShadow ? MetalInlineViewShadow.bottomOverflow : 0
-        var snapshotFrame = frame.insetBy(dx: -horizontalOverflow, dy: 0)
-        snapshotFrame.origin.y -= topOverflow
-        snapshotFrame.size.height += topOverflow + bottomOverflow
-        let drawView: (CGContext) -> Void = { context in
-            if view is MetalAnimationHorizontalOverflowProviding {
-                // drawHierarchy 会把控件自身 bounds 外的阴影切掉。
-                view.layer.render(in: context)
-            } else {
-                UIGraphicsPushContext(context)
-                let drewHierarchy = view.drawHierarchy(
-                    in: CGRect(origin: .zero, size: frame.size),
-                    afterScreenUpdates: true
-                )
-                UIGraphicsPopContext()
-                if !drewHierarchy { view.layer.render(in: context) }
-            }
-        }
+        let overflow = layout.overflow
+        let snapshotFrame = layout.snapshotBounds.offsetBy(dx: frame.minX, dy: frame.minY)
         rasters[key] = Raster(size: snapshotFrame.size) { context, rect in
             context.saveGState()
             context.clip(to: rect)
-            if showsInlineShadow {
-                let format = UIGraphicsImageRendererFormat()
-                format.scale = contentScale
-                format.preferredRange = .standard
-                let rasterSize = CGSize(
-                    width: ceil(rect.width * contentScale) / contentScale,
-                    height: ceil(rect.height * contentScale) / contentScale
-                )
-                let snapshot = UIGraphicsImageRenderer(size: rasterSize, format: format).image { rendererContext in
-                    let context = rendererContext.cgContext
-                    context.translateBy(x: horizontalOverflow, y: topOverflow)
-                    drawView(context)
+            if let container = layout.inlineContainer {
+                let snapshot = container.snapshot(for: layout, scale: contentScale, reusingSnapshot: reusingSnapshot)
+                if let image = snapshot.cgImage {
+                    context.draw(image, in: CGRect(
+                        x: rect.minX, y: rect.maxY - snapshot.size.height,
+                        width: snapshot.size.width, height: snapshot.size.height
+                    ))
                 }
-                MetalInlineViewShadow.render(snapshot, in: context, at: CGPoint(x: rect.minX, y: rect.maxY))
             } else {
-                context.translateBy(x: rect.minX + horizontalOverflow, y: rect.maxY - topOverflow)
+                context.translateBy(x: rect.minX + overflow.left, y: rect.maxY)
                 context.scaleBy(x: 1, y: -1)
-                drawView(context)
+                if view is MetalAnimationHorizontalOverflowProviding {
+                    // drawHierarchy 会把控件自身 bounds 外的阴影切掉。
+                    view.layer.render(in: context)
+                } else {
+                    UIGraphicsPushContext(context)
+                    let drewHierarchy = view.drawHierarchy(
+                        in: CGRect(origin: .zero, size: frame.size),
+                        afterScreenUpdates: true
+                    )
+                    UIGraphicsPopContext()
+                    if !drewHierarchy { view.layer.render(in: context) }
+                }
             }
             context.restoreGState()
         }
@@ -940,7 +953,7 @@ enum AnimationAtlasBuilder {
             delay: delay,
             participatesInTimeline: true,
             hidesAfterAnimation: true,
-            inlineViewCenterY: showsInlineShadow ? frame.midY : nil
+            viewSegmentAnchorY: layout.segmentAnchorY
         )
     }
 
@@ -955,9 +968,9 @@ enum AnimationAtlasBuilder {
         itemDuration: Float,
         viewportWidth: CGFloat,
         contentScale: CGFloat,
+        paddingInPixels: Int,
         device: MTLDevice
     ) throws -> AnimationAtlas {
-        let paddingInPixels = Int(ceil(CGFloat(maxBlur) * contentScale)) + 2
         let atlasWidth = 2048
         var x = 0
         var y = 0
@@ -993,22 +1006,6 @@ enum AnimationAtlasBuilder {
             throw AnimationAtlasError.cannotCreateContext
         }
 
-        context.setAllowsAntialiasing(true)
-        context.setShouldSmoothFonts(true)
-        context.scaleBy(x: contentScale, y: contentScale)
-
-        for (key, pixelRect) in pixelRectsByKey {
-            guard let raster = rasters[key] else { continue }
-            let padding = CGFloat(paddingInPixels) / contentScale
-            let contentRect = CGRect(
-                x: pixelRect.minX / contentScale + padding,
-                y: pixelRect.minY / contentScale + padding,
-                width: raster.size.width,
-                height: raster.size.height
-            )
-            raster.draw(context, contentRect)
-        }
-
         let textureDescriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba8Unorm,
             width: atlasWidth,
@@ -1020,13 +1017,6 @@ enum AnimationAtlasBuilder {
         guard let texture = device.makeTexture(descriptor: textureDescriptor), let data = context.data else {
             throw AnimationAtlasError.cannotCreateTexture
         }
-        texture.replace(
-            region: MTLRegionMake2D(0, 0, atlasWidth, atlasHeight),
-            mipmapLevel: 0,
-            withBytes: data,
-            bytesPerRow: atlasWidth * 4
-        )
-
         let blurAtlasWidth = atlasWidth
         var blurX = 0
         var blurY = 0
@@ -1049,12 +1039,33 @@ enum AnimationAtlasBuilder {
         guard blurAtlasHeight <= 16_384 else { throw AnimationAtlasError.atlasOverflow }
 
         let paddingInPoints = CGFloat(paddingInPixels) / contentScale
+        // 先验证图集尺寸并分配纹理，再截取会挂载原生 view 的行内容器。
+        context.setAllowsAntialiasing(true)
+        context.setShouldSmoothFonts(true)
+        context.scaleBy(x: contentScale, y: contentScale)
+        for (key, pixelRect) in pixelRectsByKey {
+            guard let raster = rasters[key] else { continue }
+            let contentRect = CGRect(
+                x: pixelRect.minX / contentScale + paddingInPoints,
+                y: pixelRect.minY / contentScale + paddingInPoints,
+                width: raster.size.width,
+                height: raster.size.height
+            )
+            raster.draw(context, contentRect)
+        }
+        texture.replace(
+            region: MTLRegionMake2D(0, 0, atlasWidth, atlasHeight),
+            mipmapLevel: 0,
+            withBytes: data,
+            bytesPerRow: atlasWidth * 4
+        )
+
         let instances = descriptions.enumerated().map { index, description in
             let pixelRect = pixelRectsByKey[description.key]!
             let blurPixelRect = blurPixelRects[index]
             let hidesAfterAnimation: Float = description.hidesAfterAnimation ? 1 : 0
-            let inlineSegmentIndex = description.inlineViewCenterY.flatMap { centerY in
-                contentSegments.lastIndex { centerY >= $0.contentOffsetY }
+            let viewSegmentIndex = description.viewSegmentAnchorY.flatMap { anchorY in
+                contentSegments.lastIndex { anchorY >= $0.contentOffsetY }
             }
             let absoluteOrigin = CGPoint(
                 x: description.bounds.minX - paddingInPoints,
@@ -1088,13 +1099,13 @@ enum AnimationAtlasBuilder {
                     ? description.delay + itemDuration
                     : -.greatestFiniteMagnitude,
                 hidesAfterAnimation: hidesAfterAnimation,
-                inlineSegmentIndex: Int32(inlineSegmentIndex ?? -1)
+                viewSegmentIndex: Int32(viewSegmentIndex ?? -1)
             )
         }
 
         // 以实际绘制范围为准，包含阴影、模糊以及比排版边缘更宽的字形。
         let nativeOverflow = contentSegments.lazy.flatMap(\.standaloneViewLayouts).reduce(CGFloat.zero) { padding, layout in
-            max(padding, layout.horizontalOverflow - layout.frame.minX, layout.frame.maxX + layout.horizontalOverflow - viewportWidth)
+            max(padding, layout.overflow.left - layout.frame.minX, layout.frame.maxX + layout.overflow.right - viewportWidth)
         }
         let renderOverflow = instances.reduce(nativeOverflow) { padding, instance in
             let minX = CGFloat(instance.origin.x)
