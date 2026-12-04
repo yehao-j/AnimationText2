@@ -17,7 +17,8 @@ final class ViewController: UIViewController {
         config.showsRandomLineColors = true
         let metalView = MetalAnimationView(
             frame: CGRect(x: 20, y: 100, width: view.bounds.width - 40, height: 0),
-            contentHeight: 200, configuration: config)
+            config: config
+        )
         metalView.backgroundColor = .clear
 //        metalView.layer.borderWidth = 1
 //        metalView.layer.borderColor = UIColor.green.cgColor

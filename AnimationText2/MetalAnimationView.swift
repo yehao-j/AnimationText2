@@ -172,18 +172,17 @@ final class MetalAnimationView: UIView {
         }
     }
     /// 排版与动画配置；修改配置或其中的属性后重新排版并从头播放。
-    var configuration: AnimationConfig {
+    var config: AnimationConfig {
         didSet { invalidateContentLayout() }
     }
 
-    /// contentHeight 保留给已有调用方，内容高度由播放进度决定。
+    /// 内容高度随播放进度更新。
     init(
         frame frameRect: CGRect,
-        contentHeight _: CGFloat? = nil,
-        configuration: AnimationConfig = .init()
+        config: AnimationConfig = .init()
     ) {
         precondition(frameRect.width > 0, "MetalAnimationView 需要有效的 frame，width 不能为 0")
-        self.configuration = configuration
+        self.config = config
         let device = MTLCreateSystemDefaultDevice()
         if let device {
             do {
@@ -250,7 +249,7 @@ final class MetalAnimationView: UIView {
 
         do {
             let atlas = try renderer.layout(
-                items: layoutItems, configuration: configuration, width: bounds.width,
+                items: layoutItems, config: config, width: bounds.width,
                 contentScale: contentScale, preservingTimeline: preservingTimeline
             )
             guard layoutPlayback == playbackID else {

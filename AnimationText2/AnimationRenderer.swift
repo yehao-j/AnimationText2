@@ -156,7 +156,7 @@ final class AnimationRenderer: NSObject {
 
     func layout(
         items: [MetalAnimationItem],
-        configuration: AnimationConfig,
+        config: AnimationConfig,
         width: CGFloat,
         contentScale: CGFloat,
         preservingTimeline: Bool
@@ -164,7 +164,7 @@ final class AnimationRenderer: NSObject {
         let elapsed = preservingTimeline ? Float(max(0, CACurrentMediaTime() - startTime)) : 0
         let newAtlas = try AnimationAtlasBuilder.build(
             items: items,
-            configuration: configuration,
+            config: config,
             width: width,
             contentScale: contentScale,
             previousAtlas: preservingTimeline ? atlas : nil,
@@ -180,7 +180,7 @@ final class AnimationRenderer: NSObject {
 
         if !preservingTimeline {
             playbackVersion += 1
-            startTime = CACurrentMediaTime() + configuration.startDelay
+            startTime = CACurrentMediaTime() + config.startDelay
             nextHeightIndex = 0
             nextItemToSettle = 0
             settledItems.removeAll()
@@ -190,7 +190,7 @@ final class AnimationRenderer: NSObject {
         atlas = newAtlas
         contentWidth = width
         instanceBuffer = buffer
-        travelDistance = configuration.travelDistance.isFinite ? configuration.travelDistance : 0
+        travelDistance = config.travelDistance.isFinite ? config.travelDistance : 0
         layoutVersion += 1
         return newAtlas
     }

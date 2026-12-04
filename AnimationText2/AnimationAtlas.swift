@@ -173,7 +173,7 @@ enum AnimationAtlasBuilder {
 
     static func build(
         items: [MetalAnimationItem],
-        configuration: AnimationConfig,
+        config: AnimationConfig,
         width: CGFloat,
         contentScale: CGFloat,
         previousAtlas: AnimationAtlas?,
@@ -181,14 +181,14 @@ enum AnimationAtlasBuilder {
         elapsed: Float,
         device: MTLDevice
     ) throws -> AnimationAtlas {
-        let font = configuration.font
-        let lineHeight = configuration.resolvedLineHeight
-        let lineSpacing = configuration.resolvedLineSpacing
-        let textColor = configuration.textColor
-        let letterSpacing = configuration.letterSpacing
-        let maxBlur = configuration.maxBlur.isFinite ? max(0, configuration.maxBlur) : 0
-        let itemDuration = configuration.resolvedDuration
-        let stagger = configuration.stagger.isFinite ? max(0, configuration.stagger) : 0
+        let font = config.font
+        let lineHeight = config.resolvedLineHeight
+        let lineSpacing = config.resolvedLineSpacing
+        let textColor = config.textColor
+        let letterSpacing = config.letterSpacing
+        let maxBlur = config.maxBlur.isFinite ? max(0, config.maxBlur) : 0
+        let itemDuration = config.resolvedDuration
+        let stagger = config.stagger.isFinite ? max(0, config.stagger) : 0
         let scale = max(1, contentScale)
         let paddingInPixels = Int(ceil(CGFloat(maxBlur) * scale)) + 2
         let oldTimings = Dictionary(uniqueKeysWithValues: (previousAtlas?.itemHeights ?? []).map {
@@ -201,7 +201,7 @@ enum AnimationAtlasBuilder {
                 items: items,
                 breaks: breaks,
                 font: font,
-                textAlignment: configuration.textAlignment,
+                textAlignment: config.textAlignment,
                 lineHeight: lineHeight,
                 textColor: textColor,
                 letterSpacing: letterSpacing,
@@ -212,7 +212,7 @@ enum AnimationAtlasBuilder {
                 items: items,
                 breaks: breaks,
                 font: font,
-                textAlignment: configuration.textAlignment,
+                textAlignment: config.textAlignment,
                 lineHeight: lineHeight,
                 textColor: textColor,
                 letterSpacing: letterSpacing,
@@ -285,7 +285,7 @@ enum AnimationAtlasBuilder {
                     frame: frame,
                     overflow: overflow,
                     container: container,
-                    usesSnapshot: configuration.blursCustomViews && (oldViews[itemIndex]?.usesSnapshot ?? true),
+                    usesSnapshot: config.blursCustomViews && (oldViews[itemIndex]?.usesSnapshot ?? true),
                     startTime: itemDelay,
                     endTime: itemDelay + itemDuration,
                     completion: completion
@@ -321,7 +321,7 @@ enum AnimationAtlasBuilder {
             instanceIsText: packed.isText,
             itemHeights: itemHeights,
             standaloneViewLayouts: standaloneViewLayouts,
-            lineFrames: configuration.showsRandomLineColors ? textLayout.lineFrames : [],
+            lineFrames: config.showsRandomLineColors ? textLayout.lineFrames : [],
             blurAtlasSize: packed.blurAtlasSize,
             itemDuration: itemDuration,
             hasEnd: items.contains {
