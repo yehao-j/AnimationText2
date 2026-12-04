@@ -7,9 +7,9 @@ protocol MetalAnimationHorizontalOverflowProviding {
     var horizontalAnimationOverflow: CGFloat { get }
 }
 
-private extension VerticalSpacing {
-    var resolved: VerticalSpacing {
-        VerticalSpacing(
+private extension VSpacing {
+    var resolved: VSpacing {
+        VSpacing(
             top: top.isFinite ? max(0, top) : 0,
             bottom: bottom.isFinite ? max(0, bottom) : 0
         )
@@ -32,7 +32,7 @@ struct StandaloneViewLayout {
     let frame: CGRect
     let overflow: UIEdgeInsets
     let inlineContainer: MetalInlineViewContainer?
-    var usesBlur: Bool
+    var usesSnapshot: Bool
     let startTime: Float
     let endTime: Float
     let completion: (() -> Void)?
@@ -271,8 +271,8 @@ enum AnimationAtlasBuilder {
                    ) {
                     descriptions.append(description)
                 }
-            case .inlineView(let view, _, let usesBlur, let completion),
-                 .standaloneView(let view, _, _, let usesBlur, let completion):
+            case .inlineView(let view, _, let completion),
+                 .standaloneView(let view, _, _, let completion):
                 guard let frame = textLayout.inlineFrames[itemIndex] ?? textLayout.standaloneFrames[itemIndex] else {
                     continue
                 }
@@ -296,13 +296,13 @@ enum AnimationAtlasBuilder {
                     frame: frame,
                     overflow: overflow,
                     inlineContainer: container,
-                    usesBlur: usesBlur && (oldViews[itemIndex]?.usesBlur ?? true),
+                    usesSnapshot: configuration.blursCustomViews && (oldViews[itemIndex]?.usesSnapshot ?? true),
                     startTime: itemDelay,
                     endTime: itemDelay + itemDuration,
                     completion: completion
                 )
                 standaloneViewLayouts.append(viewLayout)
-                if viewLayout.usesBlur && !settledItems.contains(itemIndex) {
+                if viewLayout.usesSnapshot && !settledItems.contains(itemIndex) {
                     descriptions.append(makeViewDescription(
                         layout: viewLayout, itemIndex: itemIndex, contentScale: scale,
                         delay: itemDelay, rasters: &rasters
@@ -323,7 +323,7 @@ enum AnimationAtlasBuilder {
         )
         for index in standaloneViewLayouts.indices
         where packed.missingSnapshots.contains(standaloneViewLayouts[index].itemIndex) {
-            standaloneViewLayouts[index].usesBlur = false
+            standaloneViewLayouts[index].usesSnapshot = false
         }
         return AnimationAtlas(
             texture: packed.texture,
@@ -383,7 +383,7 @@ enum AnimationAtlasBuilder {
         var height: CGFloat = 0
         var index = 0
         while index < items.count {
-            if case .standaloneView(let view, _, let verticalSpacing, _, _) = items[index] {
+            if case .standaloneView(let view, _, let verticalSpacing, _) = items[index] {
                 let spacing = verticalSpacing.resolved
                 height += spacing.top + max(0, view.bounds.height) + spacing.bottom + lineSpacing
                 index += 1
@@ -440,7 +440,7 @@ enum AnimationAtlasBuilder {
         var index = 0
 
         while index < items.count {
-            if case .standaloneView(let view, let alignment, let verticalSpacing, _, _) = items[index] {
+            if case .standaloneView(let view, let alignment, let verticalSpacing, _) = items[index] {
                 let spacing = verticalSpacing.resolved
                 let size = view.bounds.size
                 let width = min(max(0, size.width), contentRect.width)
@@ -689,7 +689,7 @@ enum AnimationAtlasBuilder {
                     range: NSRange(location: attributedText.length, length: text.utf16.count)
                 ))
                 attributedText.append(NSAttributedString(string: text))
-            case .inlineView(let view, let spacing, _, _):
+            case .inlineView(let view, let spacing, _):
                 let size = view.bounds.size
                 if spacing.left.isFinite, spacing.left > 0, itemIndex != items.startIndex {
                     appendSpacing(width: spacing.left)

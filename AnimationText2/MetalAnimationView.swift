@@ -7,7 +7,7 @@ enum MetalStandaloneViewAlignment {
     case right
 }
 
-struct HorizontalSpacing {
+struct HSpacing {
     let left: CGFloat
     let right: CGFloat
 
@@ -21,7 +21,7 @@ struct HorizontalSpacing {
     }
 }
 
-struct VerticalSpacing {
+struct VSpacing {
     let top: CGFloat
     let bottom: CGFloat
 
@@ -40,22 +40,19 @@ enum MetalAnimationItem {
     /// 作为行内元素紧跟前一个元素排版，按 view.bounds.size 与同一行文字垂直居中。
     /// 没有可见字形时按行高居中，阴影只扩展绘制范围。
     /// horizontalSpacing 分别控制左右间距。首个 item 省略左间距，行尾的右间距悬挂在行宽之外。
-    /// usesBlur 默认开启，用 Metal 快照播放模糊入场，结束后显示原始 view。
-    /// 关闭时由原始 view 直接淡入并移动。两种模式均在入场结束时回调 completion。
+    /// 入场效果由 AnimationConfig.blursCustomViews 控制，入场结束时回调 completion。
     case inlineView(
         UIView,
-        horizontalSpacing: HorizontalSpacing = .init(0),
-        usesBlur: Bool = true,
+        hSpacing: HSpacing = .init(0),
         completion: (() -> Void)? = nil
     )
     /// 原生 View 独占一行并按 alignment 对齐；直接读取 view.bounds.size，宽度夹紧到 MetalAnimationView 宽度。
     /// verticalSpacing 在 view 本体的上下留白，计入该行的内容高度。
-    /// usesBlur 与 inlineView 相同，关闭时直接显示原始 view 的位移和淡入动画。
+    /// 入场效果由 AnimationConfig.blursCustomViews 控制，入场结束时回调 completion。
     case standaloneView(
         UIView,
         alignment: MetalStandaloneViewAlignment = .left,
-        verticalSpacing: VerticalSpacing = .init(0),
-        usesBlur: Bool = true,
+        vSpacing: VSpacing = .init(0),
         completion: (() -> Void)? = nil
     )
     /// 标记流式内容结束。所有入场动画完成后触发 onAnimationComplete。
@@ -726,14 +723,12 @@ private final class MetalContentView: UIView {
                 container.isHidden = false
                 completedViews.insert(identifier)
                 if let completion = layout.completion { completions.append(completion) }
-            } else if !layout.usesBlur {
-                // 与 Metal shader 的三次缓出和 smoothstep 淡入共用同一进度。
+            } else if !layout.usesSnapshot {
+                // 位移沿用 Metal shader 的三次缓出曲线。
                 let progress = (elapsed - layout.startTime) / (layout.endTime - layout.startTime)
                 let remaining = 1 - progress
                 let offset = travelDistance * remaining * remaining * remaining
-                let fade = min(progress / 0.16, 1)
                 container.transform = CGAffineTransform(translationX: 0, y: CGFloat(offset))
-                container.alpha = CGFloat(fade * fade * (3 - 2 * fade))
                 container.isHidden = false
             }
         }

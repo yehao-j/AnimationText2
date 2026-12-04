@@ -246,7 +246,7 @@ final class AnimationRenderer: NSObject {
             settledEnd += 1
         }
         let animatingNativeViews = atlas.standaloneViewLayouts.contains {
-            !$0.usesBlur && $0.startTime <= elapsed && elapsed < $0.endTime
+            !$0.usesSnapshot && $0.startTime <= elapsed && elapsed < $0.endTime
         }
         // 续排后当前图集可能没有活跃实例，仍需清除上一帧已呈现的临时像素。
         let needsMetalFrame = presentedTransientContent || height > presentedHeight || firstActive < activeEnd

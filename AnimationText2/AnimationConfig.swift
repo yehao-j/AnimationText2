@@ -26,6 +26,8 @@ struct AnimationConfig {
     var travelDistance: Float
     /// 最大模糊半径（pt）；0 表示无模糊。
     var maxBlur: Float
+    /// 是否通过快照播放自定义 view 的模糊入场，再切换为原始 view；关闭时直接移动原始 view。
+    var blursCustomViews: Bool
 
     init(
         textColor: UIColor = UIColor.black.alpha(0.6),
@@ -39,7 +41,8 @@ struct AnimationConfig {
         stagger: Float = 0.5,
         startDelay: TimeInterval = 0,
         travelDistance: Float = 10,
-        maxBlur: Float = 8
+        maxBlur: Float = 8,
+        blursCustomViews: Bool = true
     ) {
         self.textColor = textColor
         self.font = font
@@ -53,6 +56,7 @@ struct AnimationConfig {
         self.startDelay = startDelay
         self.travelDistance = travelDistance
         self.maxBlur = maxBlur
+        self.blursCustomViews = blursCustomViews
     }
 
     /// 运行时语言：优先使用 App 内选定语言，未设置时回退到系统首选语言。
