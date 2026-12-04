@@ -562,6 +562,7 @@ private final class MetalContentView: UIView {
         layer.addSublayer(backgroundLayer)
 
         if let renderer {
+            addSubview(renderer.drawingView)
             renderer.onFrameRequested = { [weak self] in self?.draw() }
             let link = CADisplayLink(target: renderer, selector: #selector(AnimationRenderer.displayLinkFired))
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
@@ -594,6 +595,8 @@ private final class MetalContentView: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
+        // 单个透明 Metal 层在原生控件之上，已落定控件的阴影不会盖住后续的快照和文字。
+        renderer?.drawingView.layer.zPosition = CGFloat(atlas.itemCount)
         lineFrames = atlas.lineFrames
         standaloneViewLayouts = atlas.standaloneViewLayouts
         layoutStandaloneViews(preservingTimeline: preservingTimeline)
@@ -665,7 +668,8 @@ private final class MetalContentView: UIView {
             let identifier = ObjectIdentifier(layout.view)
             let existingContainer = standaloneContainers[identifier]
             if preservingTimeline, let old = appliedLayouts[identifier], old.frame == layout.frame,
-               old.overflow == layout.overflow, existingContainer?.superview === self {
+               old.overflow == layout.overflow, let existingContainer, existingContainer.superview === self,
+               layout.view.isDescendant(of: existingContainer) {
                 continue
             }
             appliedLayouts[identifier] = layout
@@ -704,7 +708,7 @@ private final class MetalContentView: UIView {
             let identifier = ObjectIdentifier(layout.view)
             guard !preservingTimeline || newIdentifiers.contains(identifier),
                   let container = standaloneContainers[identifier] else { continue }
-            container.isHidden = true
+            container.isHidden = !completedViews.contains(identifier)
             container.alpha = 1
             container.transform = .identity
         }
@@ -738,7 +742,7 @@ private final class MetalContentView: UIView {
 
     private func draw() {
         guard window != nil, !isPaused else { return }
-        renderer?.draw(in: self) { elapsed, travel in
+        renderer?.draw { elapsed, travel in
             updateViews(at: elapsed, travelDistance: travel)
         }
     }

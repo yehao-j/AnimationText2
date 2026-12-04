@@ -914,6 +914,10 @@ enum AnimationAtlasBuilder {
         var result = PackedRasters()
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        let previousViewImages: [Int: CGImage] = Dictionary(uniqueKeysWithValues: previousImages.compactMap { key, image in
+            if case .view(let itemIndex, _) = key { return (itemIndex, image) }
+            return nil
+        })
 
         for description in descriptions {
             let key = description.key
@@ -956,10 +960,16 @@ enum AnimationAtlasBuilder {
                 raster.draw(context, contentRect)
                 if case .view(let itemIndex, _) = key, !hasSnapshotPixels(context) {
                     raster.drawSnapshotFallback?(context, contentRect)
-                    guard hasSnapshotPixels(context) else {
-                        // UIKit 可能返回一张透明快照。让原生 view 按同一时间轴直接入场。
-                        result.missingSnapshots.insert(itemIndex)
-                        continue
+                    if !hasSnapshotPixels(context) {
+                        guard let previous = previousViewImages[itemIndex] else {
+                            // 首次抓取失败时，让原生 view 按同一时间轴直接入场。
+                            result.missingSnapshots.insert(itemIndex)
+                            continue
+                        }
+                        // 续排抓到空图时沿用已经开始播放的快照，保持原定的交接时间。
+                        context.draw(previous, in: CGRect(x: 0, y: 0,
+                                                          width: CGFloat(width) / contentScale,
+                                                          height: CGFloat(height) / contentScale))
                     }
                 }
                 guard let rasterImage = context.makeImage() else { throw AnimationAtlasError.cannotCreateContext }

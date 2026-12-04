@@ -224,16 +224,12 @@ private enum DemoText {
             .text(" Animation"),
             .inlineView(inlineViews[1], horizontalSpacing: .init(9)),
             .standaloneView(standaloneView, alignment: .left, verticalSpacing: .init(top: 6, bottom: 10), completion: {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                    standaloneIndicator.startAnimating()
-                }
+                standaloneIndicator.startAnimating()
             }),
             .text("单"),
             .text("词"),
             .inlineView(inlineSpinner, completion: {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                    inlineIndicator.startAnimating()
-                }
+                inlineIndicator.startAnimating()
             }),
             .inlineView(inlineViews[2]),
             .text("夹在"),

@@ -26,36 +26,30 @@ final class AnimationRenderer: NSObject {
 
     private final class Surface: NSObject, MTKViewDelegate {
         let view: MTKView
-        let pixelBounds: CGRect
         private var render: ((CAMetalDrawable) throws -> Void)?
         private var result: Result<Void, Error>?
 
-        init(device: MTLDevice, pixelFormat: MTLPixelFormat, pixelBounds: CGRect, scale: CGFloat) {
-            self.pixelBounds = pixelBounds
-            view = MTKView(
-                frame: CGRect(
-                    x: pixelBounds.minX / scale, y: pixelBounds.minY / scale,
-                    width: pixelBounds.width / scale, height: pixelBounds.height / scale
-                ),
-                device: device
-            )
+        init(device: MTLDevice, pixelFormat: MTLPixelFormat) {
+            view = MTKView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), device: device)
             super.init()
             view.isOpaque = false
             view.backgroundColor = .clear
+            view.isHidden = true
             view.isUserInteractionEnabled = false
             view.isPaused = true
             view.enableSetNeedsDisplay = false
             view.autoResizeDrawable = false
-            view.contentScaleFactor = scale
-            view.drawableSize = pixelBounds.size
             view.colorPixelFormat = pixelFormat
             view.framebufferOnly = false // 允许把持久画布的像素复制到 drawable。
             view.presentsWithTransaction = true
-            view.layer.zPosition = -0.5
             view.delegate = self
         }
 
-        func present(using render: @escaping (CAMetalDrawable) throws -> Void) throws -> Bool {
+        func present(
+            pixelBounds: CGRect, scale: CGFloat, using render: @escaping (CAMetalDrawable) throws -> Void
+        ) throws -> Bool {
+            if view.contentScaleFactor != scale { view.contentScaleFactor = scale }
+            if view.drawableSize != pixelBounds.size { view.drawableSize = pixelBounds.size }
             self.render = render
             defer {
                 self.render = nil
@@ -64,13 +58,18 @@ final class AnimationRenderer: NSObject {
             view.draw()
             guard let result else { return false }
             try result.get()
+            // 新尺寸的 drawable 成功呈现后，再改变同一个 MTKView 的显示范围。
+            let frame = CGRect(x: pixelBounds.minX / scale, y: pixelBounds.minY / scale,
+                               width: pixelBounds.width / scale, height: pixelBounds.height / scale)
+            if view.frame != frame { view.frame = frame }
+            if view.isHidden { view.isHidden = false }
             return true
         }
 
         func draw(in view: MTKView) {
             guard let render, view.currentRenderPassDescriptor != nil, let drawable = view.currentDrawable,
-                  drawable.texture.width == Int(pixelBounds.width),
-                  drawable.texture.height == Int(pixelBounds.height) else { return }
+                  drawable.texture.width == Int(view.drawableSize.width),
+                  drawable.texture.height == Int(view.drawableSize.height) else { return }
             result = Result { try render(drawable) }
         }
 
@@ -83,9 +82,11 @@ final class AnimationRenderer: NSObject {
     var onError: ((Error) -> Void)?
     var onFrameRequested: (() -> Void)?
     var isRenderingSuspended = false
+    var drawingView: MTKView { surface.view }
 
     private let device: MTLDevice
     private let pixelFormat: MTLPixelFormat
+    private let surface: Surface
     private let commandQueue: MTLCommandQueue
     private let horizontalPipelineState: MTLRenderPipelineState
     private let verticalPipelineState: MTLRenderPipelineState
@@ -94,13 +95,14 @@ final class AnimationRenderer: NSObject {
     private var instanceBuffer: MTLBuffer?
     private var horizontalTexture: MTLTexture?
     private var canvas: Canvas?
-    private var surface: Surface?
-    private var pendingSurface: Surface?
+    private var presentedPixelBounds: CGRect?
+    private var presentedTransientContent = false
     private var contentWidth: CGFloat = 0
     private var presentedHeight: CGFloat = 0
     private var travelDistance: Float = 0
     private var startTime = CACurrentMediaTime()
     private var layoutVersion = 0
+    private var playbackVersion = 0
     private var nextHeightIndex = 0
     private var nextItemToSettle = 0
     private var nextInstanceToSettle = 0
@@ -144,6 +146,7 @@ final class AnimationRenderer: NSObject {
         verticalDescriptor.vertexFunction = settledVertex
         verticalDescriptor.fragmentFunction = horizontalFragment
         settledPipelineState = try device.makeRenderPipelineState(descriptor: verticalDescriptor)
+        surface = Surface(device: device, pixelFormat: pixelFormat)
         super.init()
     }
 
@@ -176,6 +179,7 @@ final class AnimationRenderer: NSObject {
         if byteCount > 0 && buffer == nil { throw RendererError.instanceBufferUnavailable }
 
         if !preservingTimeline {
+            playbackVersion += 1
             startTime = CACurrentMediaTime() + configuration.startDelay
             nextHeightIndex = 0
             nextItemToSettle = 0
@@ -203,20 +207,21 @@ final class AnimationRenderer: NSObject {
         settledItems.removeAll()
         performanceMonitor = PerformanceMonitor()
         layoutVersion += 1
+        playbackVersion += 1
     }
 
     private func clearCanvas() {
-        surface?.view.removeFromSuperview()
-        pendingSurface?.view.removeFromSuperview()
-        surface = nil
-        pendingSurface = nil
+        drawingView.isHidden = true
+        presentedPixelBounds = nil
+        presentedTransientContent = false
         canvas = nil
         presentedHeight = 0
     }
 
-    func draw(in parent: UIView, updateViews: (Float, Float) -> [() -> Void]) {
+    func draw(updateViews: (Float, Float) -> [() -> Void]) {
         guard !isRenderingSuspended, let atlas else { return }
         let version = layoutVersion
+        let playback = playbackVersion
         let now = CACurrentMediaTime()
         let elapsed = Float(now - startTime)
         var heightEnd = nextHeightIndex
@@ -243,7 +248,8 @@ final class AnimationRenderer: NSObject {
         let animatingNativeViews = atlas.standaloneViewLayouts.contains {
             !$0.usesBlur && $0.startTime <= elapsed && elapsed < $0.endTime
         }
-        let needsMetalFrame = height > presentedHeight || firstActive < activeEnd
+        // 续排后当前图集可能没有活跃实例，仍需清除上一帧已呈现的临时像素。
+        let needsMetalFrame = presentedTransientContent || height > presentedHeight || firstActive < activeEnd
             || firstActive > nextInstanceToSettle
         guard needsMetalFrame || settledEnd > nextItemToSettle || animatingNativeViews else {
             if settledEnd == atlas.itemHeights.count { finish(hasEnd: atlas.hasEnd) }
@@ -256,7 +262,7 @@ final class AnimationRenderer: NSObject {
         do {
             if needsMetalFrame {
                 guard let count = try present(
-                    in: parent, atlas: atlas, height: height,
+                    atlas: atlas, height: height,
                     settledRange: nextInstanceToSettle..<firstActive,
                     activeRange: firstActive..<activeEnd, elapsed: elapsed
                 ) else {
@@ -284,11 +290,12 @@ final class AnimationRenderer: NSObject {
         CATransaction.commit()
 
         for timing in heights {
-            guard !isRenderingSuspended, layoutVersion == version else { return }
+            guard !isRenderingSuspended, playbackVersion == playback else { return }
             onItemAnimationStart?(timing.height)
         }
         for completion in completions {
-            guard !isRenderingSuspended, layoutVersion == version else { return }
+            // 回调引起的流式续排仍属于同一轮播放，本帧已完成的交接仍需通知调用方。
+            guard !isRenderingSuspended, playbackVersion == playback else { return }
             completion()
         }
         guard !isRenderingSuspended, layoutVersion == version else { return }
@@ -310,7 +317,7 @@ final class AnimationRenderer: NSObject {
     }
 
     private func present(
-        in parent: UIView, atlas: AnimationAtlas, height: CGFloat,
+        atlas: AnimationAtlas, height: CGFloat,
         settledRange: Range<Int>, activeRange: Range<Int>, elapsed: Float
     ) throws -> Int? {
         let scale = CGFloat(atlas.pixelsPerPoint)
@@ -320,22 +327,10 @@ final class AnimationRenderer: NSObject {
         guard pixelBounds.width <= CGFloat(Self.textureLimit), pixelBounds.height <= CGFloat(Self.textureLimit) else {
             throw RendererError.canvasTooLarge
         }
-        let target: Surface
-        if let surface, surface.pixelBounds == pixelBounds {
-            target = surface
-        } else if let pendingSurface, pendingSurface.pixelBounds == pixelBounds {
-            target = pendingSurface
-        } else {
-            pendingSurface?.view.removeFromSuperview()
-            target = Surface(device: device, pixelFormat: pixelFormat, pixelBounds: pixelBounds, scale: scale)
-            // 扩高时保留当前画面，直到新尺寸的完整首帧可以呈现。
-            parent.insertSubview(target.view, at: 0)
-            pendingSurface = target
-        }
-        let replacesSurface = surface !== target
+        let resized = presentedPixelBounds != pixelBounds
         var drawCallCount = 0
         var presentedCanvas: Canvas?
-        let didPresent = try target.present { [self] drawable in
+        let didPresent = try surface.present(pixelBounds: pixelBounds, scale: scale) { [self] drawable in
             let nextCanvas = try canvasCovering(pixelBounds)
             guard let commandBuffer = commandQueue.makeCommandBuffer() else { throw RendererError.encodingFailed }
             if canvas?.texture !== nextCanvas.texture {
@@ -390,7 +385,7 @@ final class AnimationRenderer: NSObject {
             }
 
             commandBuffer.commit()
-            if replacesSurface || !settledText.isEmpty {
+            if resized || !settledRange.isEmpty {
                 commandBuffer.waitUntilCompleted()
             } else {
                 commandBuffer.waitUntilScheduled()
@@ -403,11 +398,8 @@ final class AnimationRenderer: NSObject {
         }
         guard didPresent, let presentedCanvas else { return nil }
         canvas = presentedCanvas
-        if replacesSurface {
-            surface?.view.removeFromSuperview()
-            surface = target
-            pendingSurface = nil
-        }
+        presentedPixelBounds = pixelBounds
+        presentedTransientContent = !activeRange.isEmpty
         return drawCallCount
     }
 
@@ -423,7 +415,7 @@ final class AnimationRenderer: NSObject {
             width: ceil(contentWidth * scale) + padding * 2,
             height: max(1, ceil(height * scale)) + padding * 2 + abs(travel)
         ).integral
-        if let surface { bounds = bounds.union(surface.pixelBounds) }
+        if let presentedPixelBounds { bounds = bounds.union(presentedPixelBounds) }
         for index in settledRange.lowerBound..<activeRange.upperBound {
             var frame = atlas.instanceFrames[index]
             if activeRange.contains(index) {
