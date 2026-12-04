@@ -18,11 +18,12 @@ struct AnimationInstance {
 }
 
 struct StandaloneViewLayout {
+    let itemIndex: Int
     let view: UIView
     let frame: CGRect
     let overflow: UIEdgeInsets
     let inlineContainer: MetalInlineViewContainer?
-    let usesBlur: Bool
+    var usesBlur: Bool
     let startTime: Float
     let endTime: Float
     let completion: (() -> Void)?
@@ -159,6 +160,7 @@ enum AnimationAtlasBuilder {
     private struct Raster {
         let size: CGSize
         let draw: (CGContext, CGRect) -> Void
+        var drawSnapshotFallback: ((CGContext, CGRect) -> Void)? = nil
     }
 
     private struct Description {
@@ -255,10 +257,9 @@ enum AnimationAtlasBuilder {
         var nativeOverflow = previousAtlas?.nativeOverflow ?? .zero
         let travel = itemDuration > 0 && configuration.travelDistance.isFinite
             ? CGFloat(configuration.travelDistance) : 0
-        var oldViews: [ObjectIdentifier: StandaloneViewLayout] = [:]
-        for layout in previousAtlas?.standaloneViewLayouts ?? [] {
-            oldViews[ObjectIdentifier(layout.view)] = layout
-        }
+        let oldViews = Dictionary(uniqueKeysWithValues: (previousAtlas?.standaloneViewLayouts ?? []).map {
+            ($0.itemIndex, $0)
+        })
 
         for (itemIndex, item) in items.enumerated() {
             guard let height = textLayout.itemHeights[itemIndex] else { continue }
@@ -282,7 +283,7 @@ enum AnimationAtlasBuilder {
                 if textLayout.inlineFrames[itemIndex] != nil {
                     let inlineContainer = MetalInlineViewContainer.containing(view) ?? MetalInlineViewContainer()
                     container = inlineContainer
-                    if let oldLayout = oldViews[ObjectIdentifier(view)], oldLayout.frame.size == frame.size {
+                    if let oldLayout = oldViews[itemIndex], oldLayout.frame.size == frame.size {
                         overflow = oldLayout.overflow
                     } else {
                         overflow = inlineContainer.overflow(for: view)
@@ -293,17 +294,18 @@ enum AnimationAtlasBuilder {
                     overflow = UIEdgeInsets(top: 0, left: horizontal, bottom: 0, right: horizontal)
                 }
                 let viewLayout = StandaloneViewLayout(
+                    itemIndex: itemIndex,
                     view: view,
                     frame: frame,
                     overflow: overflow,
                     inlineContainer: container,
-                    usesBlur: usesBlur,
+                    usesBlur: usesBlur && (oldViews[itemIndex]?.usesBlur ?? true),
                     startTime: itemDelay,
                     endTime: itemDelay + itemDuration,
                     completion: completion
                 )
                 standaloneViewLayouts.append(viewLayout)
-                if usesBlur && !settledItems.contains(itemIndex) {
+                if viewLayout.usesBlur && !settledItems.contains(itemIndex) {
                     descriptions.append(makeViewDescription(
                         layout: viewLayout, itemIndex: itemIndex, contentScale: scale,
                         delay: itemDelay, rasters: &rasters
@@ -326,6 +328,10 @@ enum AnimationAtlasBuilder {
             descriptions: descriptions, rasters: rasters, previousImages: rastersFromPreviousLayout,
             contentScale: scale, padding: paddingInPixels, device: device
         )
+        for index in standaloneViewLayouts.indices
+        where packed.missingSnapshots.contains(standaloneViewLayouts[index].itemIndex) {
+            standaloneViewLayouts[index].usesBlur = false
+        }
         let renderOverflow = packed.frames.reduce(max(nativeOverflow.left, nativeOverflow.right)) { padding, frame in
             max(padding, -frame.minX, frame.maxX - width)
         }
@@ -818,13 +824,14 @@ enum AnimationAtlasBuilder {
         let overflow = layout.overflow
         let snapshotFrame = layout.snapshotBounds.offsetBy(dx: frame.minX, dy: frame.minY)
         let key = AnimationRasterKey.view(itemIndex, layout.snapshotBounds)
-        rasters[key] = Raster(size: snapshotFrame.size) { context, rect in
+        func drawSnapshot(in context: CGContext, rect: CGRect, usingLayer: Bool) {
             view.setNeedsLayout()
             view.layoutIfNeeded()
             context.saveGState()
+            defer { context.restoreGState() }
             context.clip(to: rect)
             if let container = layout.inlineContainer {
-                let snapshot = container.snapshot(for: layout, scale: contentScale)
+                let snapshot = container.snapshot(for: layout, scale: contentScale, usingLayer: usingLayer)
                 if let image = snapshot.cgImage {
                     context.draw(image, in: CGRect(
                         x: rect.minX, y: rect.maxY - snapshot.size.height,
@@ -834,21 +841,26 @@ enum AnimationAtlasBuilder {
             } else {
                 context.translateBy(x: rect.minX + overflow.left, y: rect.maxY)
                 context.scaleBy(x: 1, y: -1)
-                if view is MetalAnimationHorizontalOverflowProviding {
-                    // drawHierarchy 会把控件自身 bounds 外的阴影切掉。
-                    view.layer.render(in: context)
-                } else {
+                // drawHierarchy 会切掉控件 bounds 外的阴影，也可能受隐藏容器影响。
+                if !usingLayer, !(view is MetalAnimationHorizontalOverflowProviding),
+                   view.canCaptureAnimationHierarchy {
                     UIGraphicsPushContext(context)
                     let drewHierarchy = view.drawHierarchy(
                         in: CGRect(origin: .zero, size: frame.size),
                         afterScreenUpdates: true
                     )
                     UIGraphicsPopContext()
-                    if !drewHierarchy { view.layer.render(in: context) }
+                    if drewHierarchy { return }
                 }
+                context.translateBy(x: -view.bounds.minX, y: -view.bounds.minY)
+                view.layer.render(in: context)
             }
-            context.restoreGState()
         }
+        rasters[key] = Raster(
+            size: snapshotFrame.size,
+            draw: { drawSnapshot(in: $0, rect: $1, usingLayer: false) },
+            drawSnapshotFallback: { drawSnapshot(in: $0, rect: $1, usingLayer: true) }
+        )
         return Description(
             itemIndex: itemIndex, key: key, bounds: snapshotFrame, delay: delay, isText: false
         )
@@ -860,6 +872,7 @@ enum AnimationAtlasBuilder {
         var frames: [CGRect] = []
         var textImages: [Int: AnimationTextImage] = [:]
         var images: [AnimationRasterKey: CGImage] = [:]
+        var missingSnapshots: Set<Int> = []
         var blurAtlasSize = CGSize.zero
     }
 
@@ -883,6 +896,17 @@ enum AnimationAtlasBuilder {
             rowHeight = max(rowHeight, height)
             return rect
         }
+    }
+
+    private static func hasSnapshotPixels(_ context: CGContext) -> Bool {
+        guard let bytes = context.data?.assumingMemoryBound(to: UInt8.self) else { return false }
+        for row in 0..<context.height {
+            let rowStart = bytes.advanced(by: row * context.bytesPerRow)
+            for column in 0..<context.width where rowStart[column * 4 + 3] > 0 {
+                return true
+            }
+        }
+        return false
     }
 
     private static func packRasters(
@@ -938,9 +962,18 @@ enum AnimationAtlasBuilder {
                 context.setAllowsAntialiasing(true)
                 context.setShouldSmoothFonts(true)
                 context.scaleBy(x: contentScale, y: contentScale)
-                raster.draw(context, CGRect(
+                let contentRect = CGRect(
                     x: paddingInPoints, y: paddingInPoints, width: raster.size.width, height: raster.size.height
-                ))
+                )
+                raster.draw(context, contentRect)
+                if case .view(let itemIndex, _) = key, !hasSnapshotPixels(context) {
+                    raster.drawSnapshotFallback?(context, contentRect)
+                    guard hasSnapshotPixels(context) else {
+                        // UIKit 可能返回一张透明快照。让原生 view 按同一时间轴直接入场。
+                        result.missingSnapshots.insert(itemIndex)
+                        continue
+                    }
+                }
                 guard let rasterImage = context.makeImage() else { throw AnimationAtlasError.cannotCreateContext }
                 image = rasterImage
             }
@@ -954,6 +987,7 @@ enum AnimationAtlasBuilder {
         }
 
         for (description, blurRect) in zip(descriptions, blurRects) {
+            guard let image = result.images[description.key] else { continue }
             let rect = sourceRects[description.key]!
             // 光栅区的取整余量位于顶部，和 CGContext 的底对齐一致。
             let frame = pixelAligned(CGRect(
@@ -965,7 +999,7 @@ enum AnimationAtlasBuilder {
             result.frames.append(frame)
             if description.isText {
                 result.textImages[description.itemIndex] = AnimationTextImage(
-                    image: result.images[description.key]!, frame: frame
+                    image: image, frame: frame
                 )
             }
             result.instances.append(AnimationInstance(
@@ -978,6 +1012,7 @@ enum AnimationAtlasBuilder {
                 delay: description.delay
             ))
         }
+        guard !result.instances.isEmpty else { return result }
         result.texture = texture
         result.blurAtlasSize = CGSize(width: blur.width, height: blur.height)
         return result

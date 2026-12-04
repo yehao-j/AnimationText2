@@ -121,6 +121,7 @@ final class MetalAnimationView: UIView {
     private var fadeCompletions: [() -> Void] = []
 
     private var needsContentLayout = false
+    private var isLayingOutContent = false
     private var canPreserveTimeline = false
     private var appendLayoutScheduled = false
 
@@ -210,7 +211,11 @@ final class MetalAnimationView: UIView {
         guard fadeAnimator == nil, !newItems.isEmpty else { return }
         storedItems.append(contentsOf: newItems)
         needsContentLayout = true
-        guard isRenderingEnabled, !appendLayoutScheduled else { return }
+        scheduleContentLayout()
+    }
+
+    private func scheduleContentLayout() {
+        guard isRenderingEnabled, !appendLayoutScheduled, !storedItems.isEmpty else { return }
         appendLayoutScheduled = true
         let expectedPlayback = playbackID
         DispatchQueue.main.async { [weak self] in
@@ -221,19 +226,33 @@ final class MetalAnimationView: UIView {
     }
 
     func layoutItemsIfNeeded() {
-        guard isRenderingEnabled, fadeAnimator == nil, let renderer, !items.isEmpty,
-              bounds.width > 0 else { return }
+        guard !isLayingOutContent, isRenderingEnabled, fadeAnimator == nil,
+              let renderer, !items.isEmpty, bounds.width > 0 else { return }
         let contentScale = metalView.renderScale
         guard needsContentLayout || contentScale != lastContentScale else { return }
         let preservingTimeline = canPreserveTimeline
+        let layoutItems = storedItems
+        let layoutPlayback = playbackID
+        // drawHierarchy(afterScreenUpdates:) 可能会同步触发 UIKit 重新布局。
+        isLayingOutContent = true
+        defer {
+            isLayingOutContent = false
+            if needsContentLayout, layoutPlayback != playbackID || layoutItems.count != storedItems.count {
+                scheduleContentLayout()
+            }
+        }
 
         do {
             let atlas = try renderer.layout(
-                items: items, configuration: configuration, width: bounds.width,
+                items: layoutItems, configuration: configuration, width: bounds.width,
                 contentScale: contentScale, preservingTimeline: preservingTimeline
             )
+            guard layoutPlayback == playbackID else {
+                if storedItems.isEmpty { renderer.reset() }
+                return
+            }
             lastContentScale = contentScale
-            needsContentLayout = false
+            needsContentLayout = layoutItems.count != storedItems.count
             canPreserveTimeline = true
             restoreClippingWorkItem?.cancel()
             restoreClippingWorkItem = nil
@@ -450,23 +469,22 @@ final class MetalInlineViewContainer: UIView {
         layout.view.layoutIfNeeded()
     }
 
-    func snapshot(for layout: StandaloneViewLayout, scale: CGFloat) -> UIImage {
+    func snapshot(for layout: StandaloneViewLayout, scale: CGFloat, usingLayer: Bool) -> UIImage {
         let originalCenter = center
         let originalTransform = transform
         let originalAlpha = alpha
         let wasHidden = isHidden
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         configure(layout)
         transform = .identity
         alpha = 1
-        if wasHidden, let superview, let window {
-            center.x = window.convert(window.bounds, to: superview).minX - bounds.width / 2 - 1
-        }
-        isHidden = false
         defer {
             isHidden = wasHidden
             alpha = originalAlpha
             transform = originalTransform
             center = originalCenter
+            CATransaction.commit()
         }
 
         let format = UIGraphicsImageRendererFormat()
@@ -474,11 +492,13 @@ final class MetalInlineViewContainer: UIView {
         format.preferredRange = .standard
         let rect = CGRect(origin: .zero, size: bounds.size)
         return UIGraphicsImageRenderer(size: rect.size, format: format).image { context in
-            // 截取留有外边距的真实父容器，使系统把子视图和阴影一起合成到图像。
-            if !drawHierarchy(in: rect, afterScreenUpdates: true) {
-                context.cgContext.translateBy(x: -bounds.minX, y: -bounds.minY)
-                layer.render(in: context.cgContext)
-            }
+            if !usingLayer, canCaptureAnimationHierarchy,
+               drawHierarchy(in: rect, afterScreenUpdates: true) { return }
+
+            // 直接绘制模型图层，父视图的隐藏状态和裁切范围不会影响快照。
+            isHidden = false
+            context.cgContext.translateBy(x: -bounds.minX, y: -bounds.minY)
+            layer.render(in: context.cgContext)
         }
     }
 
@@ -510,6 +530,21 @@ final class MetalInlineViewContainer: UIView {
 
     private func hasShadow(_ layer: CALayer) -> Bool {
         layer.shadowOpacity > 0 && (layer.shadowColor?.alpha ?? 0) > 0
+    }
+}
+
+extension UIView {
+    var canCaptureAnimationHierarchy: Bool {
+        guard let window else { return false }
+        var ancestor: UIView? = self
+        while let view = ancestor {
+            guard !view.isHidden, view.alpha > 0 else { return false }
+            if view.clipsToBounds || view === window {
+                guard view.bounds.contains(convert(bounds, to: view)) else { return false }
+            }
+            ancestor = view.superview
+        }
+        return true
     }
 }
 
