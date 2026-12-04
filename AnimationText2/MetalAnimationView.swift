@@ -388,27 +388,12 @@ final class MetalAnimationView: UIView {
     }
 }
 
-private enum MetalInlineViewShadow {
-    private static let color = UIColor.red.cgColor
-    private static let opacity: Float = 0.65
-    private static let radius: CGFloat = 5
-    private static let offset = CGSize(width: -10, height: 10)
-
-    static func apply(to layer: CALayer) {
-        layer.shadowColor = color
-        layer.shadowOpacity = opacity
-        layer.shadowRadius = radius
-        layer.shadowOffset = offset
-        layer.shadowPath = nil
-    }
-}
-
 final class MetalItemViewContainer: UIView {
     private let contentView = UIView()
-    private let includesDefaultInlineShadow: Bool
+    private let isInline: Bool
 
-    init(includesDefaultInlineShadow: Bool) {
-        self.includesDefaultInlineShadow = includesDefaultInlineShadow
+    private init(isInline: Bool) {
+        self.isInline = isInline
         super.init(frame: .zero)
         addSubview(contentView)
     }
@@ -419,10 +404,10 @@ final class MetalItemViewContainer: UIView {
 
     static func container(for view: UIView, isInline: Bool) -> MetalItemViewContainer {
         if let container = view.superview?.superview as? MetalItemViewContainer,
-           view.superview === container.contentView, container.includesDefaultInlineShadow == isInline {
+           view.superview === container.contentView, container.isInline == isInline {
             return container
         }
-        return MetalItemViewContainer(includesDefaultInlineShadow: isInline)
+        return MetalItemViewContainer(isInline: isInline)
     }
 
     private func configureContent(_ view: UIView, size: CGSize) {
@@ -431,11 +416,6 @@ final class MetalItemViewContainer: UIView {
             contentView.addSubview(view)
         }
         view.center = CGPoint(x: contentView.bounds.midX, y: contentView.bounds.midY)
-        if includesDefaultInlineShadow && !view.layer.hasAnimationShadow {
-            MetalInlineViewShadow.apply(to: contentView.layer)
-        } else {
-            contentView.layer.shadowOpacity = 0
-        }
         view.layoutIfNeeded()
     }
 
@@ -461,7 +441,7 @@ final class MetalItemViewContainer: UIView {
     }
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        if includesDefaultInlineShadow { return super.point(inside: point, with: event) }
+        if isInline { return super.point(inside: point, with: event) }
         return contentView.point(inside: convert(point, to: contentView), with: event)
     }
 

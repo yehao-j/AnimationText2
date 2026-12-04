@@ -28,14 +28,21 @@ final class ViewController: UIViewController {
             print("-----", $0)
         }
         self.metalView = metalView
+
+        let firstBadge = makeBadge(title: "UI1", color: UIColor(red: 0.16, green: 0.48, blue: 0.78, alpha: 1))
+        let secondBadge = makeBadge(title: "UI", color: UIColor(red: 0.16, green: 0.48, blue: 0.78, alpha: 1))
+        let gpuBadge = makeBadge(title: "GPU", color: UIColor(red: 0.84, green: 0.38, blue: 0.16, alpha: 1))
+        let viewBadge = makeBadge(title: "VIEW", color: UIColor(red: 0.32, green: 0.58, blue: 0.32, alpha: 1))
+        let spinnerBox = makeInlineSpinnerBox(indicator: inlineSpinnerIndicator)
+        for inlineView in [firstBadge, gpuBadge, viewBadge, spinnerBox] {
+            inlineView.layer.shadowColor = UIColor.red.cgColor
+            inlineView.layer.shadowOpacity = 0.65
+            inlineView.layer.shadowRadius = 5
+            inlineView.layer.shadowOffset = CGSize(width: -10, height: 10)
+        }
         streamingBatches = DemoText.streamingBatches(
-            inlineViews: [
-                makeBadge(title: "UI1", color: UIColor(red: 0.16, green: 0.48, blue: 0.78, alpha: 1)),
-                makeBadge(title: "UI", color: UIColor(red: 0.16, green: 0.48, blue: 0.78, alpha: 1)),
-                makeBadge(title: "GPU", color: UIColor(red: 0.84, green: 0.38, blue: 0.16, alpha: 1)),
-                makeBadge(title: "VIEW", color: UIColor(red: 0.32, green: 0.58, blue: 0.32, alpha: 1))
-            ],
-            inlineSpinner: makeInlineSpinnerBox(indicator: inlineSpinnerIndicator),
+            inlineViews: [firstBadge, secondBadge, gpuBadge, viewBadge],
+            inlineSpinner: spinnerBox,
             inlineIndicator: inlineSpinnerIndicator,
             standaloneView: makeStandaloneView(),
             standaloneIndicator: standaloneIndicator
