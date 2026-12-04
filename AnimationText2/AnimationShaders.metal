@@ -37,7 +37,8 @@ VertexOut animatedInstanceVertex(
     const bool horizontal
 ) {
     VertexOut out = {};
-    const float progress = saturate((uniforms.time - instance.delay) / uniforms.duration);
+    const float progress = uniforms.duration > 0.0
+        ? saturate((uniforms.time - instance.delay) / uniforms.duration) : 1.0;
     out.opacity = smoothstep(0.0, 0.16, progress);
     out.blurRadiusInPixels = uniforms.maxBlurInPixels * (1.0 - smoothstep(0.12, 1.0, progress));
     const float2 uvCorner = float2(corner.x, 1.0 - corner.y);
@@ -60,17 +61,18 @@ VertexOut animatedInstanceVertex(
     return out;
 }
 
+constant float2 animationCorners[6] = {
+    float2(0, 0), float2(1, 0), float2(0, 1),
+    float2(0, 1), float2(1, 0), float2(1, 1)
+};
+
 vertex VertexOut horizontalAnimationVertex(
     uint vertexID [[vertex_id]],
     uint instanceID [[instance_id]],
     const device AnimationInstance *instances [[buffer(0)]],
     constant AnimationUniforms &uniforms [[buffer(1)]]
 ) {
-    const float2 corners[6] = {
-        float2(0, 0), float2(1, 0), float2(0, 1),
-        float2(0, 1), float2(1, 0), float2(1, 1)
-    };
-    return animatedInstanceVertex(instances[instanceID], corners[vertexID], uniforms, true);
+    return animatedInstanceVertex(instances[instanceID], animationCorners[vertexID], uniforms, true);
 }
 
 vertex VertexOut verticalAnimationVertex(
@@ -79,11 +81,27 @@ vertex VertexOut verticalAnimationVertex(
     const device AnimationInstance *instances [[buffer(0)]],
     constant AnimationUniforms &uniforms [[buffer(1)]]
 ) {
-    const float2 corners[6] = {
-        float2(0, 0), float2(1, 0), float2(0, 1),
-        float2(0, 1), float2(1, 0), float2(1, 1)
-    };
-    return animatedInstanceVertex(instances[instanceID], corners[vertexID], uniforms, false);
+    return animatedInstanceVertex(instances[instanceID], animationCorners[vertexID], uniforms, false);
+}
+
+vertex VertexOut settledTextVertex(
+    uint vertexID [[vertex_id]],
+    uint instanceID [[instance_id]],
+    const device AnimationInstance *instances [[buffer(0)]],
+    constant AnimationUniforms &uniforms [[buffer(1)]]
+) {
+    const AnimationInstance instance = instances[instanceID];
+    const float2 corner = animationCorners[vertexID];
+    const float2 uvCorner = float2(corner.x, 1.0 - corner.y);
+    const float2 position = instance.origin + uvCorner * instance.size - uniforms.renderOrigin;
+    const float2 normalized = position / uniforms.viewportSize;
+    VertexOut out = {};
+    out.position = float4(normalized.x * 2.0 - 1.0, 1.0 - normalized.y * 2.0, 0, 1);
+    out.uv = instance.uvOrigin + uvCorner * instance.uvSize;
+    out.uvMin = instance.uvOrigin;
+    out.uvMax = instance.uvOrigin + instance.uvSize;
+    out.opacity = 1.0;
+    return out;
 }
 
 float2 clampToInstance(

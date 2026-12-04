@@ -44,18 +44,11 @@ struct AnimationItemHeight {
     let height: CGFloat
 }
 
-struct AnimationTextImage {
-    let itemIndex: Int
-    let image: CGImage
-    let frame: CGRect
-}
-
 struct AnimationAtlas {
     fileprivate(set) var texture: MTLTexture?
     fileprivate(set) var instances: [AnimationInstance]
     fileprivate(set) var instanceFrames: [CGRect]
-    fileprivate(set) var instanceItemIndices: [Int]
-    fileprivate(set) var textImages: [Int: AnimationTextImage]
+    fileprivate(set) var instanceIsText: [Bool]
     let itemHeights: [AnimationItemHeight]
     let standaloneViewLayouts: [StandaloneViewLayout]
     let lineFrames: [CGRect]
@@ -73,8 +66,7 @@ struct AnimationAtlas {
         texture = nil
         instances = []
         instanceFrames = []
-        instanceItemIndices = []
-        textImages = [:]
+        instanceIsText = []
         rasterImages = [:]
     }
 }
@@ -165,7 +157,6 @@ enum AnimationAtlasBuilder {
     }
 
     private struct Description {
-        let itemIndex: Int
         let key: AnimationRasterKey
         let bounds: CGRect
         let delay: Float
@@ -266,7 +257,7 @@ enum AnimationAtlasBuilder {
             case .text(let text):
                 if !settledItems.contains(itemIndex),
                    let description = makeTextDescription(
-                    itemIndex: itemIndex, text: text, textColor: textColor,
+                    text: text, textColor: textColor,
                     glyphs: textLayout.glyphsByItem[itemIndex] ?? [], delay: itemDelay, rasters: &rasters
                    ) {
                     descriptions.append(description)
@@ -330,8 +321,7 @@ enum AnimationAtlasBuilder {
             texture: packed.texture,
             instances: packed.instances,
             instanceFrames: packed.frames,
-            instanceItemIndices: packed.itemIndices,
-            textImages: packed.textImages,
+            instanceIsText: packed.isText,
             itemHeights: itemHeights,
             standaloneViewLayouts: standaloneViewLayouts,
             lineFrames: configuration.showsRandomLineColors ? textLayout.lineFrames : [],
@@ -762,7 +752,6 @@ enum AnimationAtlasBuilder {
     }
 
     private static func makeTextDescription(
-        itemIndex: Int,
         text: String,
         textColor: UIColor,
         glyphs: [PositionedGlyph],
@@ -798,7 +787,7 @@ enum AnimationAtlasBuilder {
             }
         }
         return Description(
-            itemIndex: itemIndex, key: key, bounds: bounds, delay: delay, isText: true
+            key: key, bounds: bounds, delay: delay, isText: true
         )
     }
 
@@ -852,7 +841,7 @@ enum AnimationAtlasBuilder {
             drawSnapshotFallback: { drawSnapshot(in: $0, rect: $1, usingLayer: true) }
         )
         return Description(
-            itemIndex: itemIndex, key: key, bounds: snapshotFrame, delay: delay, isText: false
+            key: key, bounds: snapshotFrame, delay: delay, isText: false
         )
     }
 
@@ -860,8 +849,7 @@ enum AnimationAtlasBuilder {
         var texture: MTLTexture?
         var instances: [AnimationInstance] = []
         var frames: [CGRect] = []
-        var itemIndices: [Int] = []
-        var textImages: [Int: AnimationTextImage] = [:]
+        var isText: [Bool] = []
         var images: [AnimationRasterKey: CGImage] = [:]
         var missingSnapshots: Set<Int> = []
         var blurAtlasSize = CGSize.zero
@@ -937,7 +925,6 @@ enum AnimationAtlasBuilder {
             throw AnimationAtlasError.cannotCreateTexture
         }
         let paddingInPoints = CGFloat(padding) / contentScale
-        // 各字形保留自己的一份像素，完成后可独立交接给 Core Animation 图层。
         for (key, rect) in sourceRects {
             let raster = rasters[key]!
             let width = Int(rect.width)
@@ -978,7 +965,7 @@ enum AnimationAtlasBuilder {
         }
 
         for (description, blurRect) in zip(descriptions, blurRects) {
-            guard let image = result.images[description.key] else { continue }
+            guard result.images[description.key] != nil else { continue }
             let rect = sourceRects[description.key]!
             // 光栅区的取整余量位于顶部，和 CGContext 的底对齐一致。
             let frame = pixelAligned(CGRect(
@@ -988,12 +975,7 @@ enum AnimationAtlasBuilder {
                 height: rect.height / contentScale
             ), scale: contentScale)
             result.frames.append(frame)
-            result.itemIndices.append(description.itemIndex)
-            if description.isText {
-                result.textImages[description.itemIndex] = AnimationTextImage(
-                    itemIndex: description.itemIndex, image: image, frame: frame
-                )
-            }
+            result.isText.append(description.isText)
             result.instances.append(AnimationInstance(
                 origin: SIMD2(Float(frame.minX), Float(frame.minY)),
                 size: SIMD2(Float(frame.width), Float(frame.height)),

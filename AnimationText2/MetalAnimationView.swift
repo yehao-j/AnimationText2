@@ -123,7 +123,7 @@ final class MetalAnimationView: UIView {
     var onStats: ((PerformanceSnapshot) -> Void)?
     /// 收到 .end 且所有 item 的入场动画完成后，每轮播放回调一次。
     var onAnimationComplete: (() -> Void)?
-    /// 每行首个 item 渲染前回调截至该行的累计高度，相同高度不重复回调。
+    /// 每行首个 item 呈现时回调截至该行的累计高度，相同高度不重复回调。
     var onRenderedContentHeight: ((CGFloat) -> Void)?
     var onError: ((String) -> Void)?
     private(set) var initializationError: String?
@@ -210,7 +210,7 @@ final class MetalAnimationView: UIView {
               let renderer, !items.isEmpty, bounds.width > 0 else { return }
         let contentScale = metalView.renderScale
         guard needsContentLayout || contentScale != lastContentScale else { return }
-        let preservingTimeline = canPreserveTimeline
+        let preservingTimeline = canPreserveTimeline && contentScale == lastContentScale
         let layoutItems = storedItems
         let layoutPlayback = playbackID
         // drawHierarchy(afterScreenUpdates:) 可能会同步触发 UIKit 重新布局。
@@ -328,6 +328,10 @@ final class MetalAnimationView: UIView {
             guard reachedEnd, !self.needsContentLayout, !self.didReportAnimationComplete else { return }
             self.didReportAnimationComplete = true
             self.onAnimationComplete?()
+        }
+        renderer?.onError = { [weak self] error in
+            self?.metalView.isPaused = true
+            self?.onError?(error.localizedDescription)
         }
         renderer?.onItemAnimationStart = { [weak self] height in
             self?.updateRenderedHeight(height)
@@ -514,7 +518,6 @@ private final class MetalContentView: UIView {
     }
 
     private let backgroundLayer = CALayer()
-    private var settledTextLayers: [CALayer] = []
     private let renderer: AnimationRenderer?
     private var displayLink: CADisplayLink?
     private var lineFrames: [CGRect] = []
@@ -564,10 +567,6 @@ private final class MetalContentView: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        if !preservingTimeline {
-            renderer?.clearRenderLayers()
-            clearSettledText()
-        }
         lineFrames = atlas.lineFrames
         standaloneViewLayouts = atlas.standaloneViewLayouts
         layoutStandaloneViews(preservingTimeline: preservingTimeline)
@@ -575,7 +574,6 @@ private final class MetalContentView: UIView {
     }
 
     func clearContent() {
-        clearSettledText()
         lineFrames = []
         updateLineBackgrounds()
         for layout in standaloneViewLayouts {
@@ -588,14 +586,9 @@ private final class MetalContentView: UIView {
         standaloneViewLayouts.removeAll()
         completedViews.removeAll()
         appliedLayouts.removeAll()
-        subviews.forEach { $0.removeFromSuperview() }
+        standaloneContainers.values.forEach { $0.removeFromSuperview() }
         standaloneContainers.removeAll()
         updateHeight(0, width: bounds.width)
-    }
-
-    private func clearSettledText() {
-        settledTextLayers.forEach { $0.removeFromSuperlayer() }
-        settledTextLayers.removeAll()
     }
 
     private func updateLineBackgrounds() {
@@ -718,17 +711,8 @@ private final class MetalContentView: UIView {
 
     private func draw() {
         guard window != nil, !isPaused else { return }
-        renderer?.draw(in: layer) { elapsed, travel, textImages in
-            for text in textImages {
-                let textLayer = CALayer()
-                textLayer.frame = text.frame
-                textLayer.contents = text.image
-                textLayer.contentsScale = CGFloat(text.image.width) / text.frame.width
-                textLayer.zPosition = CGFloat(text.itemIndex)
-                layer.addSublayer(textLayer)
-                settledTextLayers.append(textLayer)
-            }
-            return updateViews(at: elapsed, travelDistance: travel)
+        renderer?.draw(in: self) { elapsed, travel in
+            updateViews(at: elapsed, travelDistance: travel)
         }
     }
 }
