@@ -59,8 +59,6 @@ struct AnimationAtlas {
     let itemHeights: [AnimationItemHeight]
     let standaloneViewLayouts: [StandaloneViewLayout]
     let lineFrames: [CGRect]
-    let horizontalRenderPadding: CGFloat
-    let nativeOverflow: UIEdgeInsets
     let blurAtlasSize: CGSize
     let itemDuration: Float
     let hasEnd: Bool
@@ -257,9 +255,6 @@ enum AnimationAtlasBuilder {
         var standaloneViewLayouts: [StandaloneViewLayout] = []
         var itemHeights: [AnimationItemHeight] = []
         var rasters: [AnimationRasterKey: Raster] = [:]
-        var nativeOverflow = previousAtlas?.nativeOverflow ?? .zero
-        let travel = itemDuration > 0 && configuration.travelDistance.isFinite
-            ? CGFloat(configuration.travelDistance) : 0
         let oldViews = Dictionary(uniqueKeysWithValues: (previousAtlas?.standaloneViewLayouts ?? []).map {
             ($0.itemIndex, $0)
         })
@@ -314,10 +309,6 @@ enum AnimationAtlasBuilder {
                         delay: itemDelay, rasters: &rasters
                     ))
                 }
-                nativeOverflow.top = max(nativeOverflow.top, overflow.top, overflow.top - frame.minY - min(0, travel))
-                nativeOverflow.bottom = max(nativeOverflow.bottom, overflow.bottom, frame.maxY - height + overflow.bottom + max(0, travel))
-                nativeOverflow.left = max(nativeOverflow.left, overflow.left - frame.minX)
-                nativeOverflow.right = max(nativeOverflow.right, frame.maxX + overflow.right - width)
             case .end:
                 continue
             }
@@ -335,9 +326,6 @@ enum AnimationAtlasBuilder {
         where packed.missingSnapshots.contains(standaloneViewLayouts[index].itemIndex) {
             standaloneViewLayouts[index].usesBlur = false
         }
-        let renderOverflow = packed.frames.reduce(max(nativeOverflow.left, nativeOverflow.right)) { padding, frame in
-            max(padding, -frame.minX, frame.maxX - width)
-        }
         return AnimationAtlas(
             texture: packed.texture,
             instances: packed.instances,
@@ -347,8 +335,6 @@ enum AnimationAtlasBuilder {
             itemHeights: itemHeights,
             standaloneViewLayouts: standaloneViewLayouts,
             lineFrames: configuration.showsRandomLineColors ? textLayout.lineFrames : [],
-            horizontalRenderPadding: max(previousAtlas?.horizontalRenderPadding ?? 0, ceil(renderOverflow * scale) / scale),
-            nativeOverflow: nativeOverflow,
             blurAtlasSize: packed.blurAtlasSize,
             itemDuration: itemDuration,
             hasEnd: items.contains {

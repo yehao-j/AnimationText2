@@ -105,15 +105,10 @@ private extension Unicode.Scalar {
 
 final class MetalAnimationView: UIView {
     private let metalView: MetalContentView
-    private let contentViewport = UIView()
-    private var horizontalRenderPadding: CGFloat = 0
-    private var topRenderPadding: CGFloat = 0
-    private var bottomRenderPadding: CGFloat = 0
     private var renderer: AnimationRenderer?
     private var storedItems: [MetalAnimationItem] = []
     private var lastContentScale: CGFloat = 0
     private var lastReportedContentHeight: CGFloat?
-    private var restoreClippingWorkItem: DispatchWorkItem?
 
     private var didReportAnimationComplete = false
     private var playbackID = UUID()
@@ -179,29 +174,14 @@ final class MetalAnimationView: UIView {
         )
         super.init(frame: frameRect)
         backgroundColor = .clear
-        addSubview(contentViewport)
-        contentViewport.addSubview(metalView)
+        clipsToBounds = false
+        addSubview(metalView)
         metalView.onNeedsLayout = { [weak self] in self?.layoutItemsIfNeeded() }
-        updateContentViewport()
         configureRenderer()
     }
 
     required init(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        updateContentViewport()
-    }
-
-    private func updateContentViewport() {
-        // 扩展裁切范围，同时让子视图继续使用原来的排版坐标。
-        var viewport = bounds.insetBy(dx: -horizontalRenderPadding, dy: 0)
-        viewport.origin.y -= topRenderPadding
-        viewport.size.height += topRenderPadding + bottomRenderPadding
-        contentViewport.bounds = viewport
-        contentViewport.center = CGPoint(x: viewport.midX, y: viewport.midY)
     }
 
     /// 流式追加 item（文本拆分由外部完成）。已显示的内容不重播，新 item 接续当前动画
@@ -254,18 +234,11 @@ final class MetalAnimationView: UIView {
             lastContentScale = contentScale
             needsContentLayout = layoutItems.count != storedItems.count
             canPreserveTimeline = true
-            restoreClippingWorkItem?.cancel()
-            restoreClippingWorkItem = nil
-            contentViewport.clipsToBounds = false
             if !preservingTimeline {
                 didReportAnimationComplete = false
                 lastReportedContentHeight = nil
                 updateRenderedHeight(0, notify: false)
             }
-            horizontalRenderPadding = atlas.horizontalRenderPadding
-            topRenderPadding = atlas.nativeOverflow.top
-            bottomRenderPadding = atlas.nativeOverflow.bottom
-            updateContentViewport()
             metalView.apply(atlas, preservingTimeline: preservingTimeline)
             metalView.isPaused = false
         } catch {
@@ -332,13 +305,7 @@ final class MetalAnimationView: UIView {
         appendLayoutScheduled = false
         lastContentScale = 0
         lastReportedContentHeight = nil
-        restoreClippingWorkItem?.cancel()
-        restoreClippingWorkItem = nil
         didReportAnimationComplete = false
-        contentViewport.clipsToBounds = false
-        horizontalRenderPadding = 0
-        topRenderPadding = 0
-        bottomRenderPadding = 0
         updateRenderedHeight(0, notify: false)
     }
 
@@ -358,15 +325,7 @@ final class MetalAnimationView: UIView {
         renderer?.onIdle = { [weak self] reachedEnd in
             guard let self else { return }
             self.metalView.isPaused = true
-            guard reachedEnd, !self.needsContentLayout else { return }
-            self.restoreClippingWorkItem?.cancel()
-            let restoreClipping = DispatchWorkItem { [weak self] in
-                guard let self, self.fadeAnimator == nil else { return }
-                self.contentViewport.clipsToBounds = true
-            }
-            self.restoreClippingWorkItem = restoreClipping
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: restoreClipping)
-            guard !self.didReportAnimationComplete else { return }
+            guard reachedEnd, !self.needsContentLayout, !self.didReportAnimationComplete else { return }
             self.didReportAnimationComplete = true
             self.onAnimationComplete?()
         }
@@ -382,7 +341,6 @@ final class MetalAnimationView: UIView {
         }
         frame.size.height = height
         metalView.updateHeight(height, width: bounds.width)
-        updateContentViewport()
         if notify { onRenderedContentHeight?(height) }
     }
 
@@ -569,6 +527,7 @@ private final class MetalContentView: UIView {
     init(frame frameRect: CGRect, renderer: AnimationRenderer?) {
         self.renderer = renderer
         super.init(frame: frameRect)
+        clipsToBounds = false
         backgroundLayer.zPosition = -1
         layer.addSublayer(backgroundLayer)
 
