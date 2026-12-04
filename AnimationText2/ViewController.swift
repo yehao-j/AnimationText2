@@ -224,7 +224,9 @@ private enum DemoText {
             .text(" Animation"),
             .inlineView(inlineViews[1], horizontalSpacing: .init(9)),
             .standaloneView(standaloneView, alignment: .left, verticalSpacing: .init(top: 6, bottom: 10), completion: {
-                standaloneIndicator.startAnimating()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    standaloneIndicator.startAnimating()
+                }
             }),
             .text("单"),
             .text("词"),
