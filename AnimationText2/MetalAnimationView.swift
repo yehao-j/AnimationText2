@@ -35,7 +35,7 @@ struct VSpacing {
     }
 }
 
-enum MetalAnimationItem {
+enum MetalAnimationToken {
     case text(String)
     /// 作为行内元素紧跟前一个元素排版，按 view.bounds.size 与同一行文字垂直居中。
     /// 没有可见字形时按行高居中，阴影只扩展绘制范围。
@@ -59,7 +59,7 @@ enum MetalAnimationItem {
     case end
 }
 
-extension MetalAnimationItem {
+extension MetalAnimationToken {
     var hasVisibleContent: Bool {
         switch self {
         case .text(let text):
@@ -72,11 +72,11 @@ extension MetalAnimationItem {
     }
 }
 
-extension MetalAnimationItem {
+extension MetalAnimationToken {
     /// 把一段文本拆成动画单元：英文/数字按单词，汉字、标点及其他符号逐字，连续空白合并为一个单元。
     /// 空白单元只参与排版占位，没有可见字形，因此不生成动画实例、不占动画时间槽位。
-    static func tokenize(_ text: String) -> [MetalAnimationItem] {
-        var items: [MetalAnimationItem] = []
+    static func tokenize(_ text: String) -> [MetalAnimationToken] {
+        var items: [MetalAnimationToken] = []
         var word = ""
         var whitespace = ""
 
@@ -132,7 +132,7 @@ private extension Unicode.Scalar {
 final class MetalAnimationView: UIView {
     private let metalView: MetalContentView
     private var renderer: AnimationRenderer?
-    private var storedItems: [MetalAnimationItem] = []
+    private var storedItems: [MetalAnimationToken] = []
     private var lastContentScale: CGFloat = 0
     private var lastReportedContentHeight: CGFloat?
 
@@ -164,7 +164,7 @@ final class MetalAnimationView: UIView {
     }
 
     /// 整段设置会重置内容并从头播放；流式追加请用 `append(items:)`。
-    var items: [MetalAnimationItem] {
+    var items: [MetalAnimationToken] {
         get { storedItems }
         set {
             storedItems = newValue
@@ -212,7 +212,7 @@ final class MetalAnimationView: UIView {
     /// 流式追加 item（文本拆分由外部完成）。已显示的内容不重播，新 item 接续当前动画
     /// 时间轴；同一 runloop 内的多次追加合并为一次排版重建。isRenderingEnabled 为 false 时
     /// 仅缓存，开启后统一渲染。淡出期间忽略追加。需在主线程调用。
-    func append(items newItems: [MetalAnimationItem]) {
+    func append(items newItems: [MetalAnimationToken]) {
         guard fadeAnimator == nil, !newItems.isEmpty else { return }
         storedItems.append(contentsOf: newItems)
         needsContentLayout = true

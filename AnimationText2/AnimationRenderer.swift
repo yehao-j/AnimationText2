@@ -155,7 +155,7 @@ final class AnimationRenderer: NSObject {
     }
 
     func layout(
-        items: [MetalAnimationItem],
+        items: [MetalAnimationToken],
         config: AnimationConfig,
         width: CGFloat,
         contentScale: CGFloat,

@@ -6,7 +6,7 @@ final class ViewController: UIViewController {
     private let detailLabel = UILabel()
     private let standaloneIndicator = UIActivityIndicatorView(style: .medium)
     private let inlineSpinnerIndicator = UIActivityIndicatorView(style: .medium)
-    private var streamingBatches: [[MetalAnimationItem]] = []
+    private var streamingBatches: [[MetalAnimationToken]] = []
     private var streamingWorkItem: DispatchWorkItem?
 
     override func viewDidLoad() {
@@ -219,8 +219,8 @@ private enum DemoText {
         inlineIndicator: UIActivityIndicatorView,
         standaloneView: UIView,
         standaloneIndicator: UIActivityIndicatorView
-    ) -> [[MetalAnimationItem]] {
-        let prefix: [MetalAnimationItem] = [
+    ) -> [[MetalAnimationToken]] {
+        let prefix: [MetalAnimationToken] = [
             .inlineView(inlineViews[0], hSpacing: .init(10)),
             .text("汉"),
             .text("字"),
@@ -260,7 +260,7 @@ private enum DemoText {
             .text("\n")
         ]
 
-        let bodyItems: [MetalAnimationItem] = [
+        let bodyItems: [MetalAnimationToken] = [
             .text("外"),
             .text("部"),
             .text("按"),

@@ -172,7 +172,7 @@ enum AnimationAtlasBuilder {
     }
 
     static func build(
-        items: [MetalAnimationItem],
+        items: [MetalAnimationToken],
         config: AnimationConfig,
         width: CGFloat,
         contentScale: CGFloat,
@@ -359,7 +359,7 @@ enum AnimationAtlasBuilder {
     }
 
     private static func measureContentHeight(
-        items: [MetalAnimationItem],
+        items: [MetalAnimationToken],
         breaks: Set<Int>,
         font: UIFont,
         textAlignment: NSTextAlignment,
@@ -414,7 +414,7 @@ enum AnimationAtlasBuilder {
     }
 
     private static func layoutText(
-        items: [MetalAnimationItem],
+        items: [MetalAnimationToken],
         breaks: Set<Int>,
         font: UIFont,
         textAlignment: NSTextAlignment,
@@ -494,7 +494,7 @@ enum AnimationAtlasBuilder {
     }
 
     private static func layoutTextSegment(
-        items: [MetalAnimationItem],
+        items: [MetalAnimationToken],
         range: Range<Int>,
         font: UIFont,
         textAlignment: NSTextAlignment,
@@ -647,7 +647,7 @@ enum AnimationAtlasBuilder {
     }
 
     private static func makeAttributedText(
-        items: [MetalAnimationItem],
+        items: [MetalAnimationToken],
         range: Range<Int>,
         font: UIFont,
         textAlignment: NSTextAlignment,
