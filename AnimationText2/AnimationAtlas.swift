@@ -7,6 +7,15 @@ protocol MetalAnimationHorizontalOverflowProviding {
     var horizontalAnimationOverflow: CGFloat { get }
 }
 
+private extension VerticalSpacing {
+    var resolved: VerticalSpacing {
+        VerticalSpacing(
+            top: top.isFinite ? max(0, top) : 0,
+            bottom: bottom.isFinite ? max(0, bottom) : 0
+        )
+    }
+}
+
 struct AnimationInstance {
     let origin: SIMD2<Float>
     let size: SIMD2<Float>
@@ -263,7 +272,7 @@ enum AnimationAtlasBuilder {
                     descriptions.append(description)
                 }
             case .inlineView(let view, _, let usesBlur, let completion),
-                 .standaloneView(let view, _, let usesBlur, let completion):
+                 .standaloneView(let view, _, _, let usesBlur, let completion):
                 guard let frame = textLayout.inlineFrames[itemIndex] ?? textLayout.standaloneFrames[itemIndex] else {
                     continue
                 }
@@ -275,12 +284,11 @@ enum AnimationAtlasBuilder {
                     if let oldLayout = oldViews[itemIndex], oldLayout.frame.size == frame.size {
                         overflow = oldLayout.overflow
                     } else {
-                        overflow = inlineContainer.overflow(for: view)
+                        overflow = view.animationOverflow(includesDefaultInlineShadow: true)
                     }
                 } else {
                     container = nil
-                    let horizontal = (view as? MetalAnimationHorizontalOverflowProviding)?.horizontalAnimationOverflow ?? 0
-                    overflow = UIEdgeInsets(top: 0, left: horizontal, bottom: 0, right: horizontal)
+                    overflow = view.animationOverflow()
                 }
                 let viewLayout = StandaloneViewLayout(
                     itemIndex: itemIndex,
@@ -375,8 +383,9 @@ enum AnimationAtlasBuilder {
         var height: CGFloat = 0
         var index = 0
         while index < items.count {
-            if case .standaloneView(let view, _, _, _) = items[index] {
-                height += max(0, view.bounds.height) + lineSpacing
+            if case .standaloneView(let view, _, let verticalSpacing, _, _) = items[index] {
+                let spacing = verticalSpacing.resolved
+                height += spacing.top + max(0, view.bounds.height) + spacing.bottom + lineSpacing
                 index += 1
                 continue
             }
@@ -431,7 +440,8 @@ enum AnimationAtlasBuilder {
         var index = 0
 
         while index < items.count {
-            if case .standaloneView(let view, let alignment, _, _) = items[index] {
+            if case .standaloneView(let view, let alignment, let verticalSpacing, _, _) = items[index] {
+                let spacing = verticalSpacing.resolved
                 let size = view.bounds.size
                 let width = min(max(0, size.width), contentRect.width)
                 let height = max(0, size.height)
@@ -446,13 +456,13 @@ enum AnimationAtlasBuilder {
                 }
                 let frame = CGRect(
                     x: x,
-                    y: contentRect.height - cursorY,
+                    y: contentRect.height - cursorY + spacing.top,
                     width: width,
                     height: height
                 )
                 layout.standaloneFrames[index] = frame
-                layout.itemHeights[index] = frame.maxY
-                cursorY -= height + lineSpacing
+                layout.itemHeights[index] = frame.maxY + spacing.bottom
+                cursorY -= spacing.top + height + spacing.bottom + lineSpacing
                 index += 1
                 continue
             }
@@ -681,8 +691,8 @@ enum AnimationAtlasBuilder {
                 attributedText.append(NSAttributedString(string: text))
             case .inlineView(let view, let spacing, _, _):
                 let size = view.bounds.size
-                if spacing > 0, itemIndex != items.startIndex {
-                    appendSpacing(width: spacing)
+                if spacing.left.isFinite, spacing.left > 0, itemIndex != items.startIndex {
+                    appendSpacing(width: spacing.left)
                 }
                 inlineItems[attributedText.length] = InlineItem(itemIndex: itemIndex, size: size)
                 let delegate = makeInlineViewDelegate(width: max(0, size.width))
@@ -690,8 +700,8 @@ enum AnimationAtlasBuilder {
                     string: "\u{FFFC}",
                     attributes: [kCTRunDelegateAttributeName as NSAttributedString.Key: delegate]
                 ))
-                if spacing > 0 {
-                    appendSpacing(width: spacing)
+                if spacing.right.isFinite, spacing.right > 0 {
+                    appendSpacing(width: spacing.right)
                 }
             case .standaloneView, .end:
                 continue
@@ -818,10 +828,10 @@ enum AnimationAtlasBuilder {
                     ))
                 }
             } else {
-                context.translateBy(x: rect.minX + overflow.left, y: rect.maxY)
+                context.translateBy(x: rect.minX + overflow.left, y: rect.maxY - overflow.top)
                 context.scaleBy(x: 1, y: -1)
                 // drawHierarchy 会切掉控件 bounds 外的阴影，也可能受隐藏容器影响。
-                if !usingLayer, !(view is MetalAnimationHorizontalOverflowProviding),
+                if !usingLayer, overflow == .zero, !(view is MetalAnimationHorizontalOverflowProviding),
                    view.canCaptureAnimationHierarchy {
                     UIGraphicsPushContext(context)
                     let drewHierarchy = view.drawHierarchy(

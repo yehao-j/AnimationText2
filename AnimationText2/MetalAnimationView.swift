@@ -7,25 +7,54 @@ enum MetalStandaloneViewAlignment {
     case right
 }
 
+struct HorizontalSpacing {
+    let left: CGFloat
+    let right: CGFloat
+
+    init(_ spacing: CGFloat) {
+        self.init(left: spacing, right: spacing)
+    }
+
+    init(left: CGFloat, right: CGFloat) {
+        self.left = left
+        self.right = right
+    }
+}
+
+struct VerticalSpacing {
+    let top: CGFloat
+    let bottom: CGFloat
+
+    init(_ spacing: CGFloat) {
+        self.init(top: spacing, bottom: spacing)
+    }
+
+    init(top: CGFloat, bottom: CGFloat) {
+        self.top = top
+        self.bottom = bottom
+    }
+}
+
 enum MetalAnimationItem {
     case text(String)
     /// 作为行内元素紧跟前一个元素排版，按 view.bounds.size 与同一行文字垂直居中。
     /// 没有可见字形时按行高居中，阴影只扩展绘制范围。
-    /// spacing 为 view 两侧各留出的间距。view 是首个 item 时不加左侧间距；右侧间距用行尾空格
-    /// 实现，view 排到行尾时间距悬挂不显示，也不会把 view 挤到下一行。
+    /// horizontalSpacing 分别控制左右间距。首个 item 省略左间距，行尾的右间距悬挂在行宽之外。
     /// usesBlur 默认开启，用 Metal 快照播放模糊入场，结束后显示原始 view。
     /// 关闭时由原始 view 直接淡入并移动。两种模式均在入场结束时回调 completion。
     case inlineView(
         UIView,
-        spacing: CGFloat = 0,
+        horizontalSpacing: HorizontalSpacing = .init(0),
         usesBlur: Bool = true,
         completion: (() -> Void)? = nil
     )
     /// 原生 View 独占一行并按 alignment 对齐；直接读取 view.bounds.size，宽度夹紧到 MetalAnimationView 宽度。
+    /// verticalSpacing 在 view 本体的上下留白，计入该行的内容高度。
     /// usesBlur 与 inlineView 相同，关闭时直接显示原始 view 的位移和淡入动画。
     case standaloneView(
         UIView,
         alignment: MetalStandaloneViewAlignment = .left,
+        verticalSpacing: VerticalSpacing = .init(0),
         usesBlur: Bool = true,
         completion: (() -> Void)? = nil
     )
@@ -399,20 +428,6 @@ final class MetalInlineViewContainer: UIView {
         view.superview?.superview as? MetalInlineViewContainer
     }
 
-    func overflow(for view: UIView) -> UIEdgeInsets {
-        view.layoutIfNeeded()
-        let content = visualBounds(of: view.layer)
-        let rect = content.offsetBy(dx: -view.bounds.minX, dy: -view.bounds.minY)
-        let overflow = (view as? MetalAnimationHorizontalOverflowProviding)?.horizontalAnimationOverflow ?? 0
-        let visualRect = hasShadow(view.layer) ? rect : MetalInlineViewShadow.visualBounds(of: rect)
-        return UIEdgeInsets(
-            top: max(0, ceil(-visualRect.minY)),
-            left: max(0, overflow, ceil(-visualRect.minX)),
-            bottom: max(0, ceil(visualRect.maxY - view.bounds.height)),
-            right: max(0, overflow, ceil(visualRect.maxX - view.bounds.width))
-        )
-    }
-
     func place(_ layout: StandaloneViewLayout) {
         configure(layout)
         center = CGPoint(x: layout.frame.minX + bounds.midX, y: layout.frame.minY + bounds.midY)
@@ -465,37 +480,49 @@ final class MetalInlineViewContainer: UIView {
     }
 
     private func updateShadow(for view: UIView) {
-        if hasShadow(view.layer) {
+        if view.layer.hasAnimationShadow {
             shadowView.layer.shadowOpacity = 0
         } else {
             MetalInlineViewShadow.apply(to: shadowView.layer)
         }
     }
+}
 
-    private func visualBounds(of layer: CALayer) -> CGRect {
-        guard !layer.masksToBounds else { return layer.bounds }
-        let bounds = (layer.sublayers ?? []).reduce(into: layer.bounds) { bounds, child in
+private extension CALayer {
+    var animationVisualBounds: CGRect {
+        guard !masksToBounds else { return bounds }
+        let content = (sublayers ?? []).reduce(into: bounds) { content, child in
             guard !child.isHidden, child.opacity > 0 else { return }
-            bounds = bounds.union(layer.convert(visualBounds(of: child), from: child))
+            content = content.union(convert(child.animationVisualBounds, from: child))
         }
-        return shadowBounds(bounds, on: layer)
-    }
-
-    private func shadowBounds(_ bounds: CGRect, on layer: CALayer) -> CGRect {
-        guard hasShadow(layer) else { return bounds }
-        let radius = layer.shadowRadius * 3
-        let shadow = (layer.shadowPath?.boundingBoxOfPath ?? bounds)
+        guard hasAnimationShadow else { return content }
+        let radius = shadowRadius * 3
+        let shadow = (shadowPath?.boundingBoxOfPath ?? content)
             .insetBy(dx: -radius, dy: -radius)
-            .offsetBy(dx: layer.shadowOffset.width, dy: layer.shadowOffset.height)
-        return bounds.union(shadow)
+            .offsetBy(dx: shadowOffset.width, dy: shadowOffset.height)
+        return content.union(shadow)
     }
 
-    private func hasShadow(_ layer: CALayer) -> Bool {
-        layer.shadowOpacity > 0 && (layer.shadowColor?.alpha ?? 0) > 0
+    var hasAnimationShadow: Bool {
+        shadowOpacity > 0 && (shadowColor?.alpha ?? 0) > 0
     }
 }
 
 extension UIView {
+    func animationOverflow(includesDefaultInlineShadow: Bool = false) -> UIEdgeInsets {
+        layoutIfNeeded()
+        let content = layer.animationVisualBounds.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
+        let visualBounds = includesDefaultInlineShadow && !layer.hasAnimationShadow
+            ? MetalInlineViewShadow.visualBounds(of: content) : content
+        let horizontal = (self as? MetalAnimationHorizontalOverflowProviding)?.horizontalAnimationOverflow ?? 0
+        return UIEdgeInsets(
+            top: max(0, ceil(-visualBounds.minY)),
+            left: max(0, horizontal, ceil(-visualBounds.minX)),
+            bottom: max(0, ceil(visualBounds.maxY - bounds.height)),
+            right: max(0, horizontal, ceil(visualBounds.maxX - bounds.width))
+        )
+    }
+
     var canCaptureAnimationHierarchy: Bool {
         guard let window else { return false }
         var ancestor: UIView? = self

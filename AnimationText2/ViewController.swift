@@ -207,7 +207,7 @@ private enum DemoText {
         standaloneIndicator: UIActivityIndicatorView
     ) -> [[MetalAnimationItem]] {
         let prefix: [MetalAnimationItem] = [
-            .inlineView(inlineViews[0], spacing: 10),
+            .inlineView(inlineViews[0], horizontalSpacing: .init(10)),
             .text("汉"),
             .text("字"),
             .text("与"),
@@ -216,8 +216,8 @@ private enum DemoText {
             .text(" Metal "),
             .text("一起"),
             .text(" Animation"),
-            .inlineView(inlineViews[1], spacing: 9),
-            .standaloneView(standaloneView, alignment: .left, completion: {
+            .inlineView(inlineViews[1], horizontalSpacing: .init(9)),
+            .standaloneView(standaloneView, alignment: .left, verticalSpacing: .init(top: 6, bottom: 10), completion: {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                     standaloneIndicator.startAnimating()
                 }
