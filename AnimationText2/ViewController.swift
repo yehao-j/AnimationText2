@@ -114,7 +114,13 @@ final class ViewController: UIViewController {
         let container = UIView(frame: CGRect(x: 0, y: 0, width: 260, height: 100))
         container.backgroundColor = UIColor(red: 0.16, green: 0.20, blue: 0.30, alpha: 1)
         container.layer.cornerRadius = 12
-        container.clipsToBounds = true
+        container.layer.shadowColor = UIColor(red: 0.02, green: 0.34, blue: 0.10, alpha: 1).cgColor
+        container.layer.shadowOpacity = 0.85
+        container.layer.shadowRadius = 16
+        container.layer.shadowOffset = CGSize(width: -16, height: 2)
+        container.layer.shadowPath = UIBezierPath(
+            roundedRect: container.bounds, cornerRadius: container.layer.cornerRadius
+        ).cgPath
 
         let indicator = standaloneIndicator
         indicator.color = .white
