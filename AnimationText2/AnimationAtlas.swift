@@ -45,6 +45,7 @@ struct AnimationItemHeight {
 }
 
 struct AnimationTextImage {
+    let itemIndex: Int
     let image: CGImage
     let frame: CGRect
 }
@@ -53,6 +54,7 @@ struct AnimationAtlas {
     fileprivate(set) var texture: MTLTexture?
     fileprivate(set) var instances: [AnimationInstance]
     fileprivate(set) var instanceFrames: [CGRect]
+    fileprivate(set) var instanceItemIndices: [Int]
     fileprivate(set) var textImages: [Int: AnimationTextImage]
     let itemHeights: [AnimationItemHeight]
     let standaloneViewLayouts: [StandaloneViewLayout]
@@ -73,6 +75,7 @@ struct AnimationAtlas {
         texture = nil
         instances = []
         instanceFrames = []
+        instanceItemIndices = []
         textImages = [:]
         rasterImages = [:]
     }
@@ -339,6 +342,7 @@ enum AnimationAtlasBuilder {
             texture: packed.texture,
             instances: packed.instances,
             instanceFrames: packed.frames,
+            instanceItemIndices: packed.itemIndices,
             textImages: packed.textImages,
             itemHeights: itemHeights,
             standaloneViewLayouts: standaloneViewLayouts,
@@ -870,6 +874,7 @@ enum AnimationAtlasBuilder {
         var texture: MTLTexture?
         var instances: [AnimationInstance] = []
         var frames: [CGRect] = []
+        var itemIndices: [Int] = []
         var textImages: [Int: AnimationTextImage] = [:]
         var images: [AnimationRasterKey: CGImage] = [:]
         var missingSnapshots: Set<Int> = []
@@ -997,9 +1002,10 @@ enum AnimationAtlasBuilder {
                 height: rect.height / contentScale
             ), scale: contentScale)
             result.frames.append(frame)
+            result.itemIndices.append(description.itemIndex)
             if description.isText {
                 result.textImages[description.itemIndex] = AnimationTextImage(
-                    image: image, frame: frame
+                    itemIndex: description.itemIndex, image: image, frame: frame
                 )
             }
             result.instances.append(AnimationInstance(

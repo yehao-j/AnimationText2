@@ -175,7 +175,7 @@ final class MetalAnimationView: UIView {
         }
         metalView = MetalContentView(
             frame: CGRect(x: 0, y: 0, width: frameRect.width, height: 0),
-            device: device, renderer: renderer
+            renderer: renderer
         )
         super.init(frame: frameRect)
         backgroundColor = .clear
@@ -555,10 +555,8 @@ private final class MetalContentView: UIView {
         didSet { displayLink?.isPaused = isPaused || window == nil }
     }
 
-    private let renderLayer = CAMetalLayer()
     private let backgroundLayer = CALayer()
-    private let settledTextLayer = CALayer()
-    private let standaloneContentView = UIView()
+    private var settledTextLayers: [CALayer] = []
     private let renderer: AnimationRenderer?
     private var displayLink: CADisplayLink?
     private var lineFrames: [CGRect] = []
@@ -568,22 +566,11 @@ private final class MetalContentView: UIView {
     private var appliedLayouts: [ObjectIdentifier: StandaloneViewLayout] = [:]
     private var completedViews = Set<ObjectIdentifier>()
     private var standaloneContainers: [ObjectIdentifier: UIView] = [:]
-    private var nativeOverflow = UIEdgeInsets.zero
-    private var horizontalPadding: CGFloat = 0
-
-    init(frame frameRect: CGRect, device: MTLDevice?, renderer: AnimationRenderer?) {
+    init(frame frameRect: CGRect, renderer: AnimationRenderer?) {
         self.renderer = renderer
         super.init(frame: frameRect)
+        backgroundLayer.zPosition = -1
         layer.addSublayer(backgroundLayer)
-        layer.addSublayer(settledTextLayer)
-        renderLayer.device = device
-        renderLayer.pixelFormat = .bgra8Unorm
-        renderLayer.isOpaque = false
-        renderLayer.isHidden = true
-        renderLayer.presentsWithTransaction = true
-        layer.addSublayer(renderLayer)
-        standaloneContentView.clipsToBounds = true
-        addSubview(standaloneContentView)
 
         if let renderer {
             renderer.onFrameRequested = { [weak self] in self?.draw() }
@@ -611,11 +598,6 @@ private final class MetalContentView: UIView {
 
     func updateHeight(_ height: CGFloat, width: CGFloat) {
         frame.size = CGSize(width: width, height: height)
-        var nativeBounds = bounds.insetBy(dx: -horizontalPadding, dy: 0)
-        nativeBounds.origin.y -= nativeOverflow.top
-        nativeBounds.size.height += nativeOverflow.top + nativeOverflow.bottom
-        standaloneContentView.bounds = nativeBounds
-        standaloneContentView.center = CGPoint(x: nativeBounds.midX, y: nativeBounds.midY)
         updateLineBackgrounds()
     }
 
@@ -624,25 +606,22 @@ private final class MetalContentView: UIView {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         if !preservingTimeline {
-            renderLayer.isHidden = true
-            settledTextLayer.sublayers = nil
+            renderer?.clearRenderLayers()
+            clearSettledText()
         }
         lineFrames = atlas.lineFrames
-        nativeOverflow = atlas.nativeOverflow
-        horizontalPadding = atlas.horizontalRenderPadding
         standaloneViewLayouts = atlas.standaloneViewLayouts
         layoutStandaloneViews(preservingTimeline: preservingTimeline)
-        updateHeight(bounds.height, width: bounds.width)
+        updateLineBackgrounds()
     }
 
     func clearContent() {
-        renderLayer.isHidden = true
-        settledTextLayer.sublayers = nil
+        clearSettledText()
         lineFrames = []
         updateLineBackgrounds()
         for layout in standaloneViewLayouts {
             let identifier = ObjectIdentifier(layout.view)
-            if let container = standaloneContainers[identifier], container.superview === standaloneContentView,
+            if let container = standaloneContainers[identifier], container.superview === self,
                layout.view.isDescendant(of: container) {
                 layout.view.removeFromSuperview()
             }
@@ -650,11 +629,14 @@ private final class MetalContentView: UIView {
         standaloneViewLayouts.removeAll()
         completedViews.removeAll()
         appliedLayouts.removeAll()
-        standaloneContentView.subviews.forEach { $0.removeFromSuperview() }
+        subviews.forEach { $0.removeFromSuperview() }
         standaloneContainers.removeAll()
-        nativeOverflow = .zero
-        horizontalPadding = 0
         updateHeight(0, width: bounds.width)
+    }
+
+    private func clearSettledText() {
+        settledTextLayers.forEach { $0.removeFromSuperlayer() }
+        settledTextLayers.removeAll()
     }
 
     private func updateLineBackgrounds() {
@@ -692,7 +674,7 @@ private final class MetalContentView: UIView {
         let validIdentifiers = Set(standaloneViewLayouts.map { ObjectIdentifier($0.view) })
         let staleIdentifiers = standaloneContainers.keys.filter { !validIdentifiers.contains($0) }
         for identifier in staleIdentifiers {
-            if let container = standaloneContainers[identifier], container.superview === standaloneContentView {
+            if let container = standaloneContainers[identifier], container.superview === self {
                 container.removeFromSuperview()
             }
             standaloneContainers.removeValue(forKey: identifier)
@@ -704,7 +686,7 @@ private final class MetalContentView: UIView {
             let identifier = ObjectIdentifier(layout.view)
             let existingContainer = standaloneContainers[identifier]
             if preservingTimeline, let old = appliedLayouts[identifier], old.frame == layout.frame,
-               old.overflow == layout.overflow, existingContainer?.superview === standaloneContentView {
+               old.overflow == layout.overflow, existingContainer?.superview === self {
                 continue
             }
             appliedLayouts[identifier] = layout
@@ -723,12 +705,13 @@ private final class MetalContentView: UIView {
                 layout.view.setNeedsLayout()
                 layout.view.layoutIfNeeded()
             }
-            if container !== existingContainer, existingContainer?.superview === standaloneContentView {
+            if container !== existingContainer, existingContainer?.superview === self {
                 existingContainer?.removeFromSuperview()
             }
-            if container.superview !== standaloneContentView {
+            container.layer.zPosition = CGFloat(layout.itemIndex)
+            if container.superview !== self {
                 container.isHidden = true
-                standaloneContentView.addSubview(container)
+                addSubview(container)
                 newIdentifiers.insert(identifier)
             }
             standaloneContainers[identifier] = container
@@ -776,13 +759,15 @@ private final class MetalContentView: UIView {
 
     private func draw() {
         guard window != nil, !isPaused else { return }
-        renderer?.draw(in: renderLayer) { elapsed, travel, textImages in
+        renderer?.draw(in: layer) { elapsed, travel, textImages in
             for text in textImages {
                 let textLayer = CALayer()
                 textLayer.frame = text.frame
                 textLayer.contents = text.image
                 textLayer.contentsScale = CGFloat(text.image.width) / text.frame.width
-                settledTextLayer.addSublayer(textLayer)
+                textLayer.zPosition = CGFloat(text.itemIndex)
+                layer.addSublayer(textLayer)
+                settledTextLayers.append(textLayer)
             }
             return updateViews(at: elapsed, travelDistance: travel)
         }

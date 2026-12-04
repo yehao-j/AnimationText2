@@ -6,13 +6,14 @@ public struct PerformanceSnapshot {
     public let processCPU: Double
     public let framesPerSecond: Double
     public let itemCount: Int
+    public let drawCallCount: Int
 }
 
 final class PerformanceMonitor {
     private var sampleStart = 0.0
     private var frameCount = 0
 
-    func frameRendered(at time: Double, itemCount: Int) -> PerformanceSnapshot? {
+    func frameRendered(at time: Double, itemCount: Int, drawCallCount: Int) -> PerformanceSnapshot? {
         if sampleStart == 0 { sampleStart = time }
         frameCount += 1
 
@@ -21,7 +22,8 @@ final class PerformanceMonitor {
         let snapshot = PerformanceSnapshot(
             processCPU: ProcessCPUUsage.current(),
             framesPerSecond: Double(frameCount) / elapsed,
-            itemCount: itemCount
+            itemCount: itemCount,
+            drawCallCount: drawCallCount
         )
         sampleStart = time
         frameCount = 0

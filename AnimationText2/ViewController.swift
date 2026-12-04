@@ -48,7 +48,7 @@ final class ViewController: UIViewController {
                 snapshot.processCPU,
                 snapshot.framesPerSecond
             )
-            self?.detailLabel.text = "\(snapshot.itemCount) 个动画单元 · 2 draw calls/帧 · 单核 = 100%"
+            self?.detailLabel.text = "\(snapshot.itemCount) 个动画单元 · \(snapshot.drawCallCount) draw calls/帧 · 单核 = 100%"
         }
         metalView.onAnimationComplete = { [weak self] in
             self?.statsLabel.text = "contentView 动画已结束"
