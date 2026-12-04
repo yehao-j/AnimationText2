@@ -1,26 +1,22 @@
 import Metal
-import MetalKit
 import QuartzCore
 import UIKit
 
-struct AnimationUniforms {
-    var time: Float
-    var duration: Float
-    var travelDistance: Float
-    var maxBlurInPixels: Float
-    var renderOffsetX: Float
-    var renderOffsetY: Float
-    var viewportSize: SIMD2<Float>
-    var atlasTexelSize: SIMD2<Float>
-    var visibleYRangeInPixels: SIMD2<Float>
-    var segmentIndex: Int32
+private struct AnimationUniforms {
+    let time: Float
+    let duration: Float
+    let travelDistance: Float
+    let maxBlurInPixels: Float
+    let renderOrigin: SIMD2<Float>
+    let viewportSize: SIMD2<Float>
+    let atlasTexelSize: SIMD2<Float>
 }
 
 final class AnimationRenderer: NSObject {
     var onStats: ((PerformanceSnapshot) -> Void)?
-    var onSegmentComplete: ((Int) -> Void)?
+    var onIdle: ((_ reachedEnd: Bool) -> Void)?
     var onItemAnimationStart: ((CGFloat) -> Void)?
-    /// 淡出时保留最后呈现的画面，同时拦截 MTKView 尺寸变化触发的手动重绘。
+    var onFrameRequested: (() -> Void)?
     var isRenderingSuspended = false
 
     private let device: MTLDevice
@@ -30,12 +26,13 @@ final class AnimationRenderer: NSObject {
     private var atlas: AnimationAtlas?
     private var instanceBuffer: MTLBuffer?
     private var horizontalTexture: MTLTexture?
-    private var configuration = AnimationConfig()
+    private var travelDistance: Float = 0
     private var startTime = CACurrentMediaTime()
-    private var nextItemHeightIndex = 0
-    private var completionReported: [Bool] = []
-    var debugInstanceCount: Int { atlas?.instances.count ?? 0 }
-    var horizontalRenderPadding: CGFloat { atlas?.horizontalRenderPadding ?? 0 }
+    private var layoutVersion = 0
+    private var nextHeightIndex = 0
+    private var nextItemToSettle = 0
+    private var nextInstanceToSettle = 0
+    private var settledItems: Set<Int> = []
     private var performanceMonitor = PerformanceMonitor()
 
     init(device: MTLDevice, pixelFormat: MTLPixelFormat) throws {
@@ -65,8 +62,6 @@ final class AnimationRenderer: NSObject {
         verticalDescriptor.colorAttachments[0].pixelFormat = pixelFormat
         let verticalAttachment = verticalDescriptor.colorAttachments[0]!
         verticalAttachment.isBlendingEnabled = true
-        verticalAttachment.rgbBlendOperation = .add
-        verticalAttachment.alphaBlendOperation = .add
         verticalAttachment.sourceRGBBlendFactor = .one
         verticalAttachment.sourceAlphaBlendFactor = .one
         verticalAttachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
@@ -75,44 +70,46 @@ final class AnimationRenderer: NSObject {
         super.init()
     }
 
-    @discardableResult
+    @objc func displayLinkFired() {
+        onFrameRequested?()
+    }
+
     func layout(
         items: [MetalAnimationItem],
         configuration: AnimationConfig,
-        contentRect: CGRect,
-        viewportSize: CGSize,
+        width: CGFloat,
         contentScale: CGFloat,
         preservingTimeline: Bool
-    ) throws -> [AnimationContentSegment] {
-        // 流式追加：保留 startTime 与旧实例的 delay，旧内容保持最终态不重播，
-        // 新实例从当前已播时间（或队尾）接续。
+    ) throws -> AnimationAtlas {
         let elapsed = preservingTimeline ? Float(max(0, CACurrentMediaTime() - startTime)) : 0
-        let atlas = try AnimationAtlasBuilder.build(
+        let newAtlas = try AnimationAtlasBuilder.build(
             items: items,
             configuration: configuration,
-            contentRect: contentRect,
-            viewportSize: viewportSize,
+            width: width,
             contentScale: contentScale,
-            existingDelays: preservingTimeline ? atlas?.sequenceDelays ?? [] : [],
+            previousAtlas: preservingTimeline ? atlas : nil,
+            settledItems: preservingTimeline ? settledItems : [],
             elapsed: elapsed,
             device: device
         )
-        let byteCount = atlas.instances.count * MemoryLayout<AnimationInstance>.stride
-        instanceBuffer = byteCount == 0 ? nil : device.makeBuffer(
-            bytes: atlas.instances,
-            length: byteCount,
-            options: .storageModeShared
+        let byteCount = newAtlas.instances.count * MemoryLayout<AnimationInstance>.stride
+        let buffer = byteCount == 0 ? nil : device.makeBuffer(
+            bytes: newAtlas.instances, length: byteCount, options: .storageModeShared
         )
-        self.atlas = atlas
-        self.configuration = configuration
-        completionReported = [Bool](repeating: false, count: atlas.contentSegments.count)
-        if !preservingTimeline { replay() }
-        return atlas.contentSegments
-    }
+        if byteCount > 0 && buffer == nil { throw RendererError.instanceBufferUnavailable }
 
-    func replay() {
-        startTime = CACurrentMediaTime() + configuration.startDelay
-        nextItemHeightIndex = 0
+        if !preservingTimeline {
+            startTime = CACurrentMediaTime() + configuration.startDelay
+            nextHeightIndex = 0
+            nextItemToSettle = 0
+            settledItems.removeAll()
+        }
+        nextInstanceToSettle = 0
+        atlas = newAtlas
+        instanceBuffer = buffer
+        travelDistance = configuration.travelDistance.isFinite ? configuration.travelDistance : 0
+        layoutVersion += 1
+        return newAtlas
     }
 
     func reset() {
@@ -120,197 +117,215 @@ final class AnimationRenderer: NSObject {
         atlas = nil
         instanceBuffer = nil
         horizontalTexture = nil
-        completionReported = []
+        nextHeightIndex = 0
+        nextItemToSettle = 0
+        nextInstanceToSettle = 0
+        settledItems.removeAll()
         performanceMonitor = PerformanceMonitor()
-        replay()
+        layoutVersion += 1
     }
 
     func draw(
-        in view: MTKView,
-        segmentIndex: Int,
-        horizontalRenderPadding: CGFloat,
-        updateViews: (Float, Float) -> [() -> Void]
+        in layer: CAMetalLayer,
+        updateViews: (Float, Float, [AnimationTextImage]) -> [() -> Void]
     ) {
-        guard !isRenderingSuspended, let atlas, atlas.contentSegments.indices.contains(segmentIndex) else { return }
-        let contentSegment = atlas.contentSegments[segmentIndex]
+        guard !isRenderingSuspended, let atlas else { return }
+        let version = layoutVersion
         let now = CACurrentMediaTime()
         let elapsed = Float(now - startTime)
-        if segmentIndex == 0 {
-            while nextItemHeightIndex < atlas.itemHeights.count {
-                let itemHeight = atlas.itemHeights[nextItemHeightIndex]
-                guard itemHeight.delay <= max(0, elapsed) else { break }
-                nextItemHeightIndex += 1
-                onItemAnimationStart?(itemHeight.height)
-                guard !isRenderingSuspended, self.atlas?.texture === atlas.texture else { return }
-            }
+        while nextHeightIndex < atlas.itemHeights.count,
+              atlas.itemHeights[nextHeightIndex].delay <= elapsed {
+            let height = atlas.itemHeights[nextHeightIndex].height
+            nextHeightIndex += 1
+            onItemAnimationStart?(height)
+            guard !isRenderingSuspended, layoutVersion == version else { return }
         }
 
-        guard let renderPassDescriptor = view.currentRenderPassDescriptor,
-              let drawable = view.currentDrawable,
-              let commandBuffer = commandQueue.makeCommandBuffer() else { return }
-        if atlas.instances.isEmpty {
-            // 即使全部内容由 UIKit 绘制，也要清除上一帧的 Metal 内容。
-            guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+        var firstActive = nextInstanceToSettle
+        while firstActive < atlas.instances.count,
+              atlas.instances[firstActive].delay + atlas.itemDuration <= elapsed {
+            firstActive += 1
+        }
+        var activeEnd = firstActive
+        while activeEnd < atlas.instances.count, atlas.instances[activeEnd].delay < elapsed {
+            activeEnd += 1
+        }
+
+        var settledEnd = nextItemToSettle
+        var textImages: [AnimationTextImage] = []
+        while settledEnd < atlas.itemHeights.count,
+              atlas.itemHeights[settledEnd].delay + atlas.itemDuration <= elapsed {
+            let index = atlas.itemHeights[settledEnd].itemIndex
+            if let image = atlas.textImages[index] { textImages.append(image) }
+            settledEnd += 1
+        }
+        let hasActiveNativeView = atlas.standaloneViewLayouts.contains {
+            !$0.usesBlur && $0.startTime <= elapsed && elapsed < $0.endTime
+        }
+        guard firstActive < activeEnd || settledEnd > nextItemToSettle || hasActiveNativeView else {
+            if settledEnd == atlas.itemHeights.count { finish(hasEnd: atlas.hasEnd) }
+            return
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if firstActive < activeEnd {
+            let activeRange = firstActive..<activeEnd
+            guard present(layer: layer, atlas: atlas, activeRange: activeRange, elapsed: elapsed) else {
+                CATransaction.commit()
                 return
             }
-            encoder.endEncoding()
+            layer.isHidden = false
         } else {
-            guard let instanceBuffer, let horizontalTexture = horizontalTexture(for: atlas),
-                  encodeInstances(
-                    in: view, atlas: atlas, segmentIndex: segmentIndex, elapsed: elapsed,
-                    horizontalRenderPadding: horizontalRenderPadding,
-                    instanceBuffer: instanceBuffer, horizontalTexture: horizontalTexture,
-                    commandBuffer: commandBuffer, renderPassDescriptor: renderPassDescriptor
-                  ) else { return }
+            layer.isHidden = true
         }
 
-        if view.presentsWithTransaction {
-            // 同一事务呈现移除快照的 Metal 帧，并显示对应的 UIKit 视图。
-            commandBuffer.commit()
-            commandBuffer.waitUntilScheduled()
-            guard commandBuffer.status != .error else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            drawable.present()
-            let completions = updateViews(elapsed, configuration.travelDistance)
-            CATransaction.commit()
-            for completion in completions {
-                guard !isRenderingSuspended else { return }
-                completion()
-            }
-        } else {
-            commandBuffer.present(drawable)
-            commandBuffer.commit()
+        // 在显示移除了已完成实例的帧时，同时安装静态像素与对应的原生视图。
+        let completions = updateViews(elapsed, travelDistance, textImages)
+        CATransaction.commit()
+        for timing in atlas.itemHeights[nextItemToSettle..<settledEnd] {
+            settledItems.insert(timing.itemIndex)
         }
+        nextItemToSettle = settledEnd
+        nextInstanceToSettle = firstActive
 
-        guard !isRenderingSuspended else { return }
-        if segmentIndex == 0,
-           let snapshot = performanceMonitor.frameRendered(at: now, itemCount: atlas.itemHeights.count) {
+        for completion in completions {
+            guard !isRenderingSuspended, layoutVersion == version else { return }
+            completion()
+        }
+        guard !isRenderingSuspended, layoutVersion == version else { return }
+        if let snapshot = performanceMonitor.frameRendered(at: now, itemCount: atlas.itemHeights.count) {
             onStats?(snapshot)
         }
-        reportCompletion(of: segmentIndex, in: atlas, at: elapsed)
+        guard !isRenderingSuspended, layoutVersion == version else { return }
+        if settledEnd == atlas.itemHeights.count { finish(hasEnd: atlas.hasEnd) }
     }
 
-    private func encodeInstances(
-        in view: MTKView,
-        atlas: AnimationAtlas,
-        segmentIndex: Int,
-        elapsed: Float,
-        horizontalRenderPadding: CGFloat,
-        instanceBuffer: MTLBuffer,
-        horizontalTexture: MTLTexture,
-        commandBuffer: MTLCommandBuffer,
-        renderPassDescriptor: MTLRenderPassDescriptor
+    private func finish(hasEnd: Bool) {
+        atlas?.releaseRasters()
+        nextInstanceToSettle = 0
+        instanceBuffer = nil
+        horizontalTexture = nil
+        onIdle?(hasEnd)
+    }
+
+    private func present(
+        layer: CAMetalLayer, atlas: AnimationAtlas, activeRange: Range<Int>, elapsed: Float
     ) -> Bool {
-        let horizontalPass = MTLRenderPassDescriptor()
-        horizontalPass.colorAttachments[0].texture = horizontalTexture
-        horizontalPass.colorAttachments[0].loadAction = .clear
-        horizontalPass.colorAttachments[0].storeAction = .store
-        horizontalPass.colorAttachments[0].clearColor = MTLClearColor(
-            red: 0, green: 0, blue: 0, alpha: 0
-        )
-        guard let horizontalEncoder = commandBuffer.makeRenderCommandEncoder(
-            descriptor: horizontalPass
-        ) else {
+        guard let texture = atlas.texture, let instanceBuffer,
+              let horizontalTexture = horizontalTexture(for: atlas),
+              let commandBuffer = commandQueue.makeCommandBuffer() else { return false }
+
+        // Drawable 只覆盖仍在入场的内容。总内容可以继续增长，已完成像素的图层保持原样。
+        let scale = CGFloat(atlas.pixelsPerPoint)
+        let travel = CGFloat(travelDistance)
+        let activeBounds = atlas.instanceFrames[activeRange].reduce(CGRect.null) { bounds, frame in
+            bounds.union(frame).union(frame.offsetBy(dx: 0, dy: travel))
+        }
+        let x = floor(activeBounds.minX * scale)
+        let y = floor(activeBounds.minY * scale)
+        let width = ceil(activeBounds.maxX * scale) - x
+        let height = ceil(activeBounds.maxY * scale) - y
+        let frame = CGRect(x: x / scale, y: y / scale, width: width / scale, height: height / scale)
+        let drawableSize = CGSize(width: width, height: height)
+        let oldFrame = layer.frame
+        let oldDrawableSize = layer.drawableSize
+        let oldScale = layer.contentsScale
+        if layer.frame != frame { layer.frame = frame }
+        if layer.contentsScale != scale { layer.contentsScale = scale }
+        if layer.drawableSize != drawableSize { layer.drawableSize = drawableSize }
+        guard let drawable = layer.nextDrawable(),
+              encode(
+                drawable: drawable, texture: texture, horizontalTexture: horizontalTexture,
+                instanceBuffer: instanceBuffer, activeRange: activeRange, atlas: atlas,
+                frame: frame, elapsed: elapsed, commandBuffer: commandBuffer
+              ) else {
+            layer.frame = oldFrame
+            layer.contentsScale = oldScale
+            layer.drawableSize = oldDrawableSize
             return false
         }
 
-        let contentSegment = atlas.contentSegments[segmentIndex]
-        let scaleY = view.drawableSize.height / view.bounds.height
-        let topInPixels = max(0, ceil(contentSegment.snapshotOverflow.top * scaleY))
-        let bottomInPixels = min(
-            view.drawableSize.height,
-            max(topInPixels, ceil((contentSegment.snapshotOverflow.top + contentSegment.visibleHeight) * scaleY))
-        )
-        var uniforms = AnimationUniforms(
-            time: elapsed,
-            duration: atlas.itemDuration,
-            travelDistance: configuration.travelDistance,
-            maxBlurInPixels: atlas.maxBlur * atlas.pixelsPerPoint,
-            renderOffsetX: Float(horizontalRenderPadding),
-            renderOffsetY: Float(contentSegment.renderOffsetY + contentSegment.snapshotOverflow.bottom),
-            viewportSize: SIMD2(Float(view.bounds.width), Float(view.bounds.height)),
-            atlasTexelSize: SIMD2(
-                1 / Float(atlas.texture.width),
-                1 / Float(atlas.texture.height)
-            ),
-            visibleYRangeInPixels: SIMD2(Float(topInPixels), Float(bottomInPixels)),
-            segmentIndex: Int32(segmentIndex)
-        )
-
-        horizontalEncoder.setRenderPipelineState(horizontalPipelineState)
-        horizontalEncoder.setVertexBuffer(instanceBuffer, offset: 0, index: 0)
-        horizontalEncoder.setVertexBytes(
-            &uniforms,
-            length: MemoryLayout<AnimationUniforms>.stride,
-            index: 1
-        )
-        horizontalEncoder.setFragmentBytes(
-            &uniforms,
-            length: MemoryLayout<AnimationUniforms>.stride,
-            index: 1
-        )
-        horizontalEncoder.setFragmentTexture(atlas.texture, index: 0)
-        horizontalEncoder.drawPrimitives(
-            type: .triangle,
-            vertexStart: 0,
-            vertexCount: 6,
-            instanceCount: atlas.instances.count
-        )
-        horizontalEncoder.endEncoding()
-
-        guard let verticalEncoder = commandBuffer.makeRenderCommandEncoder(
-            descriptor: renderPassDescriptor
-        ) else {
+        commandBuffer.commit()
+        commandBuffer.waitUntilScheduled()
+        guard commandBuffer.status != .error else {
+            layer.frame = oldFrame
+            layer.contentsScale = oldScale
+            layer.drawableSize = oldDrawableSize
             return false
         }
-        verticalEncoder.setRenderPipelineState(verticalPipelineState)
-        if !contentSegment.standaloneViewLayouts.contains(where: \.usesBlur) {
-            verticalEncoder.setScissorRect(MTLScissorRect(
-                x: 0, y: 0, width: Int(view.drawableSize.width), height: Int(bottomInPixels)
-            ))
-        }
-        verticalEncoder.setVertexBuffer(instanceBuffer, offset: 0, index: 0)
-        verticalEncoder.setVertexBytes(
-            &uniforms,
-            length: MemoryLayout<AnimationUniforms>.stride,
-            index: 1
-        )
-        verticalEncoder.setFragmentTexture(horizontalTexture, index: 0)
-        verticalEncoder.drawPrimitives(
-            type: .triangle,
-            vertexStart: 0,
-            vertexCount: 6,
-            instanceCount: atlas.instances.count
-        )
-        verticalEncoder.endEncoding()
+        drawable.present()
         return true
     }
 
-    private func reportCompletion(of segmentIndex: Int, in atlas: AnimationAtlas, at elapsed: Float) {
-        guard !isRenderingSuspended, self.atlas?.texture === atlas.texture,
-              atlas.hasEnd,
-              segmentIndex != 0 || nextItemHeightIndex == atlas.itemHeights.count,
-              !completionReported[segmentIndex],
-              elapsed >= atlas.segmentAnimationEnds[segmentIndex] else { return }
-        completionReported[segmentIndex] = true
-        onSegmentComplete?(segmentIndex)
+    private func encode(
+        drawable: CAMetalDrawable,
+        texture: MTLTexture,
+        horizontalTexture: MTLTexture,
+        instanceBuffer: MTLBuffer,
+        activeRange: Range<Int>,
+        atlas: AnimationAtlas,
+        frame: CGRect,
+        elapsed: Float,
+        commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        func makePass(texture: MTLTexture, loadAction: MTLLoadAction) -> MTLRenderPassDescriptor {
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = texture
+            pass.colorAttachments[0].loadAction = loadAction
+            pass.colorAttachments[0].storeAction = .store
+            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+            return pass
+        }
+        var uniforms = AnimationUniforms(
+            time: elapsed,
+            duration: atlas.itemDuration,
+            travelDistance: travelDistance,
+            maxBlurInPixels: atlas.maxBlur * atlas.pixelsPerPoint,
+            renderOrigin: SIMD2(Float(frame.minX), Float(frame.minY)),
+            viewportSize: SIMD2(Float(frame.width), Float(frame.height)),
+            atlasTexelSize: SIMD2(1 / Float(texture.width), 1 / Float(texture.height))
+        )
+        // 每个入场实例会覆盖自己的模糊纹理区域，静态内容不再参与这两个 pass。
+        let horizontalPass = makePass(texture: horizontalTexture, loadAction: .dontCare)
+        guard let horizontal = commandBuffer.makeRenderCommandEncoder(descriptor: horizontalPass) else {
+            return false
+        }
+        horizontal.setRenderPipelineState(horizontalPipelineState)
+        horizontal.setVertexBuffer(instanceBuffer, offset: 0, index: 0)
+        horizontal.setVertexBytes(&uniforms, length: MemoryLayout<AnimationUniforms>.stride, index: 1)
+        horizontal.setFragmentBytes(&uniforms, length: MemoryLayout<AnimationUniforms>.stride, index: 1)
+        horizontal.setFragmentTexture(texture, index: 0)
+        horizontal.drawPrimitives(
+            type: .triangle, vertexStart: 0, vertexCount: 6,
+            instanceCount: activeRange.count, baseInstance: activeRange.lowerBound
+        )
+        horizontal.endEncoding()
+
+        let verticalPass = makePass(texture: drawable.texture, loadAction: .clear)
+        guard let vertical = commandBuffer.makeRenderCommandEncoder(descriptor: verticalPass) else {
+            return false
+        }
+        vertical.setRenderPipelineState(verticalPipelineState)
+        vertical.setVertexBuffer(instanceBuffer, offset: 0, index: 0)
+        vertical.setVertexBytes(&uniforms, length: MemoryLayout<AnimationUniforms>.stride, index: 1)
+        vertical.setFragmentTexture(horizontalTexture, index: 0)
+        vertical.drawPrimitives(
+            type: .triangle, vertexStart: 0, vertexCount: 6,
+            instanceCount: activeRange.count, baseInstance: activeRange.lowerBound
+        )
+        vertical.endEncoding()
+        return true
     }
 
     private func horizontalTexture(for atlas: AnimationAtlas) -> MTLTexture? {
         let width = Int(atlas.blurAtlasSize.width)
         let height = Int(atlas.blurAtlasSize.height)
-        if let horizontalTexture,
-           horizontalTexture.width == width,
-           horizontalTexture.height == height {
+        if let horizontalTexture, horizontalTexture.width == width, horizontalTexture.height == height {
             return horizontalTexture
         }
-
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm,
-            width: width,
-            height: height,
-            mipmapped: false
+            pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false
         )
         descriptor.usage = [.renderTarget, .shaderRead]
         descriptor.storageMode = .private
@@ -322,11 +337,13 @@ final class AnimationRenderer: NSObject {
 enum RendererError: LocalizedError {
     case commandQueueUnavailable
     case shaderUnavailable
+    case instanceBufferUnavailable
 
     var errorDescription: String? {
         switch self {
         case .commandQueueUnavailable: return "无法创建 Metal 命令队列"
         case .shaderUnavailable: return "无法加载 Metal 着色器"
+        case .instanceBufferUnavailable: return "无法创建 Metal 动画实例缓冲区"
         }
     }
 }

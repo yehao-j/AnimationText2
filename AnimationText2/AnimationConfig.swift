@@ -33,7 +33,7 @@ struct AnimationConfig {
         textAlignment: NSTextAlignment = .left,
         lineHeight: CGFloat? = nil,
         letterSpacing: CGFloat = 0,
-        lineSpacing: CGFloat? = nil,
+        lineSpacing: CGFloat? = 0,
         showsRandomLineColors: Bool = false,
         duration: Float = 2,
         stagger: Float = 0.5,

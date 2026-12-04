@@ -9,9 +9,6 @@ struct AnimationInstance {
     float2 blurUVOrigin;
     float2 blurUVSize;
     float delay;
-    float endTime;
-    float hidesAfterAnimation;
-    int viewSegmentIndex;
 };
 
 struct AnimationUniforms {
@@ -19,12 +16,9 @@ struct AnimationUniforms {
     float duration;
     float travelDistance;
     float maxBlurInPixels;
-    float renderOffsetX;
-    float renderOffsetY;
+    float2 renderOrigin;
     float2 viewportSize;
     float2 atlasTexelSize;
-    float2 visibleYRangeInPixels;
-    int segmentIndex;
 };
 
 struct VertexOut {
@@ -34,7 +28,6 @@ struct VertexOut {
     float2 uvMax;
     float opacity;
     float blurRadiusInPixels;
-    float2 visibleYRange [[flat]];
 };
 
 VertexOut animatedInstanceVertex(
@@ -44,13 +37,7 @@ VertexOut animatedInstanceVertex(
     const bool horizontal
 ) {
     VertexOut out = {};
-    out.position = float4(2, 2, 0, 1);
-    const bool finished = uniforms.time >= instance.endTime;
-    if (finished ? instance.hidesAfterAnimation > 0.5 : uniforms.time <= instance.delay) {
-        return out;
-    }
-
-    const float progress = finished ? 1.0 : saturate((uniforms.time - instance.delay) / uniforms.duration);
+    const float progress = saturate((uniforms.time - instance.delay) / uniforms.duration);
     out.opacity = smoothstep(0.0, 0.16, progress);
     out.blurRadiusInPixels = uniforms.maxBlurInPixels * (1.0 - smoothstep(0.12, 1.0, progress));
     const float2 uvCorner = float2(corner.x, 1.0 - corner.y);
@@ -61,21 +48,14 @@ VertexOut animatedInstanceVertex(
         const float2 blurUV = instance.blurUVOrigin + uvCorner * instance.blurUVSize;
         out.position = float4(blurUV.x * 2.0 - 1.0, 1.0 - blurUV.y * 2.0, 0, 1);
     } else {
-        const bool isViewSnapshot = instance.viewSegmentIndex >= 0;
-        if (isViewSnapshot && instance.viewSegmentIndex != uniforms.segmentIndex) {
-            return out;
-        }
-        // View 快照由所属段完整绘制，文字和行背景仍按分段边界裁切。
-        out.visibleYRange = isViewSnapshot ? float2(-INFINITY, INFINITY) : uniforms.visibleYRangeInPixels;
         out.uv = instance.blurUVOrigin + uvCorner * instance.blurUVSize;
         out.uvMin = instance.blurUVOrigin;
         out.uvMax = instance.blurUVOrigin + instance.blurUVSize;
         const float easedProgress = 1.0 - pow(1.0 - progress, 3.0);
-        float2 position = instance.origin + corner * instance.size;
-        position.x += uniforms.renderOffsetX;
-        position.y += uniforms.renderOffsetY;
-        position.y -= (1.0 - easedProgress) * uniforms.travelDistance;
-        out.position = float4(position / uniforms.viewportSize * 2.0 - 1.0, 0, 1);
+        float2 position = instance.origin + uvCorner * instance.size - uniforms.renderOrigin;
+        position.y += (1.0 - easedProgress) * uniforms.travelDistance;
+        const float2 normalized = position / uniforms.viewportSize;
+        out.position = float4(normalized.x * 2.0 - 1.0, 1.0 - normalized.y * 2.0, 0, 1);
     }
     return out;
 }
@@ -188,9 +168,6 @@ fragment float4 animationVerticalFragment(
     VertexOut in [[stage_in]],
     texture2d<float> horizontalAtlas [[texture(0)]]
 ) {
-    if (in.position.y < in.visibleYRange.x || in.position.y >= in.visibleYRange.y) {
-        discard_fragment();
-    }
     constexpr sampler blurSampler(filter::linear, address::clamp_to_edge);
     const float2 texelSize = 1.0 / float2(
         horizontalAtlas.get_width(),

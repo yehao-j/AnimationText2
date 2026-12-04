@@ -1,4 +1,4 @@
-import MetalKit
+import Metal
 import UIKit
 
 enum MetalStandaloneViewAlignment {
@@ -29,7 +29,7 @@ enum MetalAnimationItem {
         usesBlur: Bool = true,
         completion: (() -> Void)? = nil
     )
-    /// 标记流式内容结束。所有分段的入场动画完成后触发 onAnimationComplete。
+    /// 标记流式内容结束。所有入场动画完成后触发 onAnimationComplete。
     case end
 }
 
@@ -104,18 +104,15 @@ private extension Unicode.Scalar {
 }
 
 final class MetalAnimationView: UIView {
-    private var metalViews: [MetalContentView] = []
+    private let metalView: MetalContentView
     private let contentViewport = UIView()
-    private let contentHeight: CGFloat
     private var horizontalRenderPadding: CGFloat = 0
     private var topRenderPadding: CGFloat = 0
     private var bottomRenderPadding: CGFloat = 0
-    private var device: MTLDevice?
     private var renderer: AnimationRenderer?
     private var storedItems: [MetalAnimationItem] = []
     private var lastContentScale: CGFloat = 0
     private var lastReportedContentHeight: CGFloat?
-    private var completedSegmentIndexes: Set<Int> = []
     private var restoreClippingWorkItem: DispatchWorkItem?
 
     private var didReportAnimationComplete = false
@@ -157,32 +154,35 @@ final class MetalAnimationView: UIView {
         didSet { invalidateContentLayout() }
     }
 
+    /// contentHeight 保留给已有调用方，内容高度由播放进度决定。
     init(
         frame frameRect: CGRect,
-        contentHeight: CGFloat,
+        contentHeight _: CGFloat? = nil,
         configuration: AnimationConfig = .init()
     ) {
-        // 排版宽度与单个 Metal 画布高度在创建时确定且不再变化，必须传入有效值。
         precondition(frameRect.width > 0, "MetalAnimationView 需要有效的 frame，width 不能为 0")
-        precondition(contentHeight > 0, "MetalAnimationView 需要有效的 contentHeight，contentHeight 不能为 0")
         self.configuration = configuration
-        self.contentHeight = contentHeight
-        self.device = MTLCreateSystemDefaultDevice()
-        if let metalDevice =  self.device {
+        let device = MTLCreateSystemDefaultDevice()
+        if let device {
             do {
-                renderer = try AnimationRenderer(device: metalDevice, pixelFormat: .bgra8Unorm)
+                renderer = try AnimationRenderer(device: device, pixelFormat: .bgra8Unorm)
             } catch {
                 initializationError = error.localizedDescription
             }
         } else {
             initializationError = "这台设备不支持 Metal"
         }
+        metalView = MetalContentView(
+            frame: CGRect(x: 0, y: 0, width: frameRect.width, height: 0),
+            device: device, renderer: renderer
+        )
         super.init(frame: frameRect)
         backgroundColor = .clear
         addSubview(contentViewport)
+        contentViewport.addSubview(metalView)
+        metalView.onNeedsLayout = { [weak self] in self?.layoutItemsIfNeeded() }
         updateContentViewport()
         configureRenderer()
-        appendMetalView()
     }
 
     required init(coder: NSCoder) {
@@ -222,19 +222,15 @@ final class MetalAnimationView: UIView {
 
     func layoutItemsIfNeeded() {
         guard isRenderingEnabled, fadeAnimator == nil, let renderer, !items.isEmpty,
-              bounds.width > 0, contentHeight > 0 else { return }
-        let contentScale = metalViews[0].renderScale
+              bounds.width > 0 else { return }
+        let contentScale = metalView.renderScale
         guard needsContentLayout || contentScale != lastContentScale else { return }
-        let preservingTimeline = needsContentLayout && canPreserveTimeline
+        let preservingTimeline = canPreserveTimeline
 
         do {
-            let contentSegments = try renderer.layout(
-                items: items,
-                configuration: configuration,
-                contentRect: CGRect(x: 0, y: 0, width: bounds.width, height: contentHeight),
-                viewportSize: CGSize(width: bounds.width, height: contentHeight),
-                contentScale: contentScale,
-                preservingTimeline: preservingTimeline
+            let atlas = try renderer.layout(
+                items: items, configuration: configuration, width: bounds.width,
+                contentScale: contentScale, preservingTimeline: preservingTimeline
             )
             lastContentScale = contentScale
             needsContentLayout = false
@@ -242,11 +238,17 @@ final class MetalAnimationView: UIView {
             restoreClippingWorkItem?.cancel()
             restoreClippingWorkItem = nil
             contentViewport.clipsToBounds = false
-            horizontalRenderPadding = renderer.horizontalRenderPadding
-            topRenderPadding = contentSegments.map(\.nativeOverflow.top).max() ?? 0
-            bottomRenderPadding = contentSegments.map(\.nativeOverflow.bottom).max() ?? 0
+            if !preservingTimeline {
+                didReportAnimationComplete = false
+                lastReportedContentHeight = nil
+                updateRenderedHeight(0, notify: false)
+            }
+            horizontalRenderPadding = atlas.horizontalRenderPadding
+            topRenderPadding = atlas.nativeOverflow.top
+            bottomRenderPadding = atlas.nativeOverflow.bottom
             updateContentViewport()
-            updateMetalViews(with: contentSegments, preservingTimeline: preservingTimeline)
+            metalView.apply(atlas, preservingTimeline: preservingTimeline)
+            metalView.isPaused = false
         } catch {
             onError?(error.localizedDescription)
         }
@@ -291,13 +293,19 @@ final class MetalAnimationView: UIView {
         }
         fadeAnimator = animator
         renderer?.isRenderingSuspended = true
-        metalViews.forEach { $0.isPaused = true }
+        metalView.isPaused = true
         animator.startAnimation()
     }
 
     /// 清除上一轮流式内容和时间轴，下一次 append 从头播放。
     func reset() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         playbackID = UUID()
+        renderer?.reset()
+        metalView.isPaused = true
+        metalView.clearContent()
         cancelFadeOut()
         storedItems = []
         needsContentLayout = true
@@ -305,7 +313,6 @@ final class MetalAnimationView: UIView {
         appendLayoutScheduled = false
         lastContentScale = 0
         lastReportedContentHeight = nil
-        completedSegmentIndexes.removeAll()
         restoreClippingWorkItem?.cancel()
         restoreClippingWorkItem = nil
         didReportAnimationComplete = false
@@ -313,15 +320,7 @@ final class MetalAnimationView: UIView {
         horizontalRenderPadding = 0
         topRenderPadding = 0
         bottomRenderPadding = 0
-        updateContentViewport()
-        renderer?.reset()
-        metalViews.forEach {
-            $0.isPaused = true
-            $0.clearContent()
-            $0.removeFromSuperview()
-        }
-        metalViews.removeAll()
-        appendMetalView().isPaused = true
+        updateRenderedHeight(0, notify: false)
     }
 
     private func cancelFadeOut() {
@@ -337,17 +336,11 @@ final class MetalAnimationView: UIView {
         renderer?.onStats = { [weak self] snapshot in
             self?.onStats?(snapshot)
         }
-        renderer?.onSegmentComplete = { [weak self] segmentIndex in
+        renderer?.onIdle = { [weak self] reachedEnd in
             guard let self else { return }
-            self.completedSegmentIndexes.insert(segmentIndex)
-            // 序号 0 的 contentView 负责驱动整体事件（高度回调、性能统计），
-            // 要等所有分段都完成后才能暂停，因此不在这里单独停掉它。
-            if segmentIndex != 0, self.metalViews.indices.contains(segmentIndex) {
-                self.metalViews[segmentIndex].isPaused = true
-            }
-            guard self.completedSegmentIndexes.count == self.metalViews.count else { return }
-            self.metalViews.forEach { $0.isPaused = true }
-            guard !self.needsContentLayout else { return }
+            self.metalView.isPaused = true
+            guard reachedEnd, !self.needsContentLayout else { return }
+            self.restoreClippingWorkItem?.cancel()
             let restoreClipping = DispatchWorkItem { [weak self] in
                 guard let self, self.fadeAnimator == nil else { return }
                 self.contentViewport.clipsToBounds = true
@@ -359,68 +352,32 @@ final class MetalAnimationView: UIView {
             self.onAnimationComplete?()
         }
         renderer?.onItemAnimationStart = { [weak self] height in
-            guard let self else { return }
-            guard self.lastReportedContentHeight != height else { return }
-            self.lastReportedContentHeight = height
-            self.frame.size.height = height
-            self.onRenderedContentHeight?(height)
+            self?.updateRenderedHeight(height)
         }
     }
 
-    @discardableResult
-    private func appendMetalView() -> MetalContentView {
-        let index = metalViews.count
-        let metalView = MetalContentView(
-            frame: CGRect(x: 0, y: 0, width: bounds.width, height: contentHeight),
-            device: device,
-            renderer: renderer,
-            segmentIndex: index
-        )
-        metalView.onNeedsLayout = { [weak self] in
-            self?.layoutItemsIfNeeded()
+    private func updateRenderedHeight(_ height: CGFloat, notify: Bool = true) {
+        if notify {
+            if let previous = lastReportedContentHeight, previous >= height { return }
+            lastReportedContentHeight = height
         }
-        metalViews.append(metalView)
-        contentViewport.addSubview(metalView)
-        return metalView
-    }
-
-    private func updateMetalViews(
-        with contentSegments: [AnimationContentSegment],
-        preservingTimeline: Bool
-    ) {
-        completedSegmentIndexes.removeAll()
-        if !preservingTimeline { didReportAnimationComplete = false }
-        while metalViews.count < contentSegments.count {
-            appendMetalView()
-        }
-        while metalViews.count > contentSegments.count {
-            metalViews.removeLast().removeFromSuperview()
-        }
-        var y: CGFloat = 0
-        for (index, segment) in contentSegments.enumerated() {
-            let metalView = metalViews[index]
-            metalView.frame = CGRect(x: 0, y: y, width: bounds.width, height: contentHeight)
-            // 让前一段溢出的动画出现在后一段上方，同时保留子视图的触摸顺序。
-            metalView.layer.zPosition = CGFloat(contentSegments.count - index)
-            metalView.applyStandaloneViewLayouts(
-                segment.standaloneViewLayouts,
-                preservingTimeline: preservingTimeline
-            )
-            metalView.isPaused = false
-            metalView.updateRenderFrame(horizontalPadding: horizontalRenderPadding, segment: segment)
-            y += segment.visibleHeight + configuration.resolvedLineSpacing
-        }
+        frame.size.height = height
+        metalView.updateHeight(height, width: bounds.width)
+        updateContentViewport()
+        if notify { onRenderedContentHeight?(height) }
     }
 
     private func invalidateContentLayout() {
-        if fadeAnimator != nil {
-            playbackID = UUID()
-            appendLayoutScheduled = false
-            cancelFadeOut()
-        }
+        playbackID = UUID()
+        appendLayoutScheduled = false
+        if fadeAnimator != nil { cancelFadeOut() }
         needsContentLayout = true
         canPreserveTimeline = false
-        layoutItemsIfNeeded()
+        if storedItems.isEmpty {
+            reset()
+        } else {
+            layoutItemsIfNeeded()
+        }
     }
 }
 
@@ -447,7 +404,6 @@ private enum MetalInlineViewShadow {
 
 final class MetalInlineViewContainer: UIView {
     private let shadowView = UIView()
-    private var cachedSnapshot: (bounds: CGRect, image: UIImage)?
 
     init() {
         super.init(frame: .zero)
@@ -494,11 +450,7 @@ final class MetalInlineViewContainer: UIView {
         layout.view.layoutIfNeeded()
     }
 
-    func snapshot(for layout: StandaloneViewLayout, scale: CGFloat, reusingSnapshot: Bool) -> UIImage {
-        let snapshotBounds = layout.snapshotBounds
-        if reusingSnapshot, let cachedSnapshot, cachedSnapshot.bounds == snapshotBounds, cachedSnapshot.image.scale == scale {
-            return cachedSnapshot.image
-        }
+    func snapshot(for layout: StandaloneViewLayout, scale: CGFloat) -> UIImage {
         let originalCenter = center
         let originalTransform = transform
         let originalAlpha = alpha
@@ -521,15 +473,13 @@ final class MetalInlineViewContainer: UIView {
         format.scale = scale
         format.preferredRange = .standard
         let rect = CGRect(origin: .zero, size: bounds.size)
-        let image = UIGraphicsImageRenderer(size: rect.size, format: format).image { context in
+        return UIGraphicsImageRenderer(size: rect.size, format: format).image { context in
             // 截取留有外边距的真实父容器，使系统把子视图和阴影一起合成到图像。
             if !drawHierarchy(in: rect, afterScreenUpdates: true) {
                 context.cgContext.translateBy(x: -bounds.minX, y: -bounds.minY)
                 layer.render(in: context.cgContext)
             }
         }
-        cachedSnapshot = (snapshotBounds, image)
-        return image
     }
 
     private func updateShadow(for view: UIView) {
@@ -563,76 +513,98 @@ final class MetalInlineViewContainer: UIView {
     }
 }
 
-private final class MetalContentView: UIView, MTKViewDelegate {
+private final class MetalContentView: UIView {
     var onNeedsLayout: (() -> Void)?
-    var renderScale: CGFloat { renderView.contentScaleFactor }
-    var isPaused: Bool {
-        get { renderView.isPaused }
-        set { renderView.isPaused = newValue }
+    var renderScale: CGFloat { window?.screen.scale ?? contentScaleFactor }
+    var isPaused = true {
+        didSet { displayLink?.isPaused = isPaused || window == nil }
     }
 
-    private let renderView: MTKView
+    private let renderLayer = CAMetalLayer()
+    private let backgroundLayer = CALayer()
+    private let settledTextLayer = CALayer()
     private let standaloneContentView = UIView()
     private let renderer: AnimationRenderer?
-    private let segmentIndex: Int
+    private var displayLink: CADisplayLink?
+    private var lineFrames: [CGRect] = []
+    private var lineBackgrounds: [CALayer] = []
+    private var visibleLineCount = 0
     private var standaloneViewLayouts: [StandaloneViewLayout] = []
+    private var appliedLayouts: [ObjectIdentifier: StandaloneViewLayout] = [:]
     private var completedViews = Set<ObjectIdentifier>()
     private var standaloneContainers: [ObjectIdentifier: UIView] = [:]
+    private var nativeOverflow = UIEdgeInsets.zero
+    private var horizontalPadding: CGFloat = 0
 
-    init(
-        frame frameRect: CGRect,
-        device: MTLDevice?,
-        renderer: AnimationRenderer?,
-        segmentIndex: Int
-    ) {
+    init(frame frameRect: CGRect, device: MTLDevice?, renderer: AnimationRenderer?) {
         self.renderer = renderer
-        self.segmentIndex = segmentIndex
-        renderView = MTKView(frame: CGRect(origin: .zero, size: frameRect.size), device: device)
         super.init(frame: frameRect)
-        renderView.colorPixelFormat = .bgra8Unorm
-        renderView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-        renderView.isOpaque = false
-        renderView.backgroundColor = .clear
-        renderView.isUserInteractionEnabled = false
-        renderView.framebufferOnly = true
-        renderView.enableSetNeedsDisplay = false
-        renderView.isPaused = false
-        renderView.preferredFramesPerSecond = 60
-        renderView.delegate = self
-        addSubview(renderView)
-
-        standaloneContentView.frame = bounds
+        layer.addSublayer(backgroundLayer)
+        layer.addSublayer(settledTextLayer)
+        renderLayer.device = device
+        renderLayer.pixelFormat = .bgra8Unorm
+        renderLayer.isOpaque = false
+        renderLayer.isHidden = true
+        renderLayer.presentsWithTransaction = true
+        layer.addSublayer(renderLayer)
         standaloneContentView.clipsToBounds = true
         addSubview(standaloneContentView)
+
+        if let renderer {
+            renderer.onFrameRequested = { [weak self] in self?.draw() }
+            let link = CADisplayLink(target: renderer, selector: #selector(AnimationRenderer.displayLinkFired))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
+            link.isPaused = true
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
     }
 
     required init(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func updateRenderFrame(horizontalPadding: CGFloat, segment: AnimationContentSegment) {
-        var renderBounds = bounds.insetBy(dx: -horizontalPadding, dy: 0)
-        var nativeBounds = renderBounds
-        nativeBounds.origin.y -= segment.nativeOverflow.top
-        nativeBounds.size.height += segment.nativeOverflow.top + segment.nativeOverflow.bottom
-        renderBounds.origin.y -= segment.snapshotOverflow.top
-        renderBounds.size.height += segment.snapshotOverflow.top + segment.snapshotOverflow.bottom
-        standaloneContentView.bounds = nativeBounds
-        standaloneContentView.center = CGPoint(x: nativeBounds.midX, y: nativeBounds.midY)
-        renderView.frame = renderBounds
+    deinit {
+        displayLink?.invalidate()
     }
 
-    func applyStandaloneViewLayouts(
-        _ layouts: [StandaloneViewLayout],
-        preservingTimeline: Bool
-    ) {
-        standaloneViewLayouts = layouts
-        // 这一分段的所有帧按事务呈现，避免异步帧抢在交接帧之前显示。
-        renderView.presentsWithTransaction = !layouts.isEmpty
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        displayLink?.isPaused = isPaused || window == nil
+        if window != nil { onNeedsLayout?() }
+    }
+
+    func updateHeight(_ height: CGFloat, width: CGFloat) {
+        frame.size = CGSize(width: width, height: height)
+        var nativeBounds = bounds.insetBy(dx: -horizontalPadding, dy: 0)
+        nativeBounds.origin.y -= nativeOverflow.top
+        nativeBounds.size.height += nativeOverflow.top + nativeOverflow.bottom
+        standaloneContentView.bounds = nativeBounds
+        standaloneContentView.center = CGPoint(x: nativeBounds.midX, y: nativeBounds.midY)
+        updateLineBackgrounds()
+    }
+
+    func apply(_ atlas: AnimationAtlas, preservingTimeline: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        if !preservingTimeline {
+            renderLayer.isHidden = true
+            settledTextLayer.sublayers = nil
+        }
+        lineFrames = atlas.lineFrames
+        nativeOverflow = atlas.nativeOverflow
+        horizontalPadding = atlas.horizontalRenderPadding
+        standaloneViewLayouts = atlas.standaloneViewLayouts
         layoutStandaloneViews(preservingTimeline: preservingTimeline)
+        updateHeight(bounds.height, width: bounds.width)
     }
 
     func clearContent() {
+        renderLayer.isHidden = true
+        settledTextLayer.sublayers = nil
+        lineFrames = []
+        updateLineBackgrounds()
         for layout in standaloneViewLayouts {
             let identifier = ObjectIdentifier(layout.view)
             if let container = standaloneContainers[identifier], container.superview === standaloneContentView,
@@ -642,9 +614,43 @@ private final class MetalContentView: UIView, MTKViewDelegate {
         }
         standaloneViewLayouts.removeAll()
         completedViews.removeAll()
+        appliedLayouts.removeAll()
         standaloneContentView.subviews.forEach { $0.removeFromSuperview() }
         standaloneContainers.removeAll()
-        renderView.presentsWithTransaction = false
+        nativeOverflow = .zero
+        horizontalPadding = 0
+        updateHeight(0, width: bounds.width)
+    }
+
+    private func updateLineBackgrounds() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let height = bounds.height + 0.001
+        var visibleCount = min(visibleLineCount, lineFrames.count)
+        while visibleCount > 0 && lineFrames[visibleCount - 1].maxY > height {
+            visibleCount -= 1
+        }
+        while visibleCount < lineFrames.count && lineFrames[visibleCount].maxY <= height {
+            visibleCount += 1
+        }
+        for index in visibleCount..<max(visibleCount, visibleLineCount) {
+            lineBackgrounds[index].isHidden = true
+        }
+        for index in min(visibleCount, visibleLineCount)..<visibleCount {
+            if index == lineBackgrounds.count {
+                let background = CALayer()
+                background.backgroundColor = UIColor(
+                    hue: .random(in: 0...1), saturation: 0.7, brightness: 1, alpha: 0.1
+                ).cgColor
+                lineBackgrounds.append(background)
+                backgroundLayer.addSublayer(background)
+            }
+            let background = lineBackgrounds[index]
+            background.frame = lineFrames[index]
+            background.isHidden = false
+        }
+        visibleLineCount = visibleCount
     }
 
     private func layoutStandaloneViews(preservingTimeline: Bool) {
@@ -655,12 +661,18 @@ private final class MetalContentView: UIView, MTKViewDelegate {
                 container.removeFromSuperview()
             }
             standaloneContainers.removeValue(forKey: identifier)
+            appliedLayouts.removeValue(forKey: identifier)
         }
 
         var newIdentifiers = Set<ObjectIdentifier>()
         for layout in standaloneViewLayouts {
             let identifier = ObjectIdentifier(layout.view)
             let existingContainer = standaloneContainers[identifier]
+            if preservingTimeline, let old = appliedLayouts[identifier], old.frame == layout.frame,
+               old.overflow == layout.overflow, existingContainer?.superview === standaloneContentView {
+                continue
+            }
+            appliedLayouts[identifier] = layout
             let container: UIView
             if let inlineContainer = layout.inlineContainer {
                 inlineContainer.place(layout)
@@ -727,19 +739,17 @@ private final class MetalContentView: UIView, MTKViewDelegate {
         return completions
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-        onNeedsLayout?()
-        if isPaused {
-            draw(in: view)
+    private func draw() {
+        guard window != nil, !isPaused else { return }
+        renderer?.draw(in: renderLayer) { elapsed, travel, textImages in
+            for text in textImages {
+                let textLayer = CALayer()
+                textLayer.frame = text.frame
+                textLayer.contents = text.image
+                textLayer.contentsScale = CGFloat(text.image.width) / text.frame.width
+                settledTextLayer.addSublayer(textLayer)
+            }
+            return updateViews(at: elapsed, travelDistance: travel)
         }
-    }
-
-    func draw(in view: MTKView) {
-        renderer?.draw(
-            in: view,
-            segmentIndex: segmentIndex,
-            horizontalRenderPadding: -view.frame.minX,
-            updateViews: updateViews
-        )
     }
 }

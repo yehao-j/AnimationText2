@@ -222,30 +222,30 @@ private enum DemoText {
                     standaloneIndicator.startAnimating()
                 }
             }),
-//            .text("单"),
-//            .text("词"),
-//            .inlineView(inlineSpinner, completion: {
-//                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-//                    inlineIndicator.startAnimating()
-//                }
-//            }),
-//            .inlineView(inlineViews[2]),
-//            .text("夹在"),
-//            .text(" Chinese "),
-//            .text("和"),
-//            .text(" UIKit "),
-//            .text("中间"),
-//            .text("\n"),
-//
-//            .text("静"),
-//            .text("态"),
-//            .inlineView(inlineViews[3]),
-//            .text("也能"),
-//            .text("和"),
-//            .text(" Text "),
-//            .text("一起"),
-//            .text("出现"),
-//            .text("\n")
+            .text("单"),
+            .text("词"),
+            .inlineView(inlineSpinner, completion: {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                    inlineIndicator.startAnimating()
+                }
+            }),
+            .inlineView(inlineViews[2]),
+            .text("夹在"),
+            .text(" Chinese "),
+            .text("和"),
+            .text(" UIKit "),
+            .text("中间"),
+            .text("\n"),
+
+            .text("静"),
+            .text("态"),
+            .inlineView(inlineViews[3]),
+            .text("也能"),
+            .text("和"),
+            .text(" Text "),
+            .text("一起"),
+            .text("出现"),
+            .text("\n")
         ]
 
         let bodyItems: [MetalAnimationItem] = [
